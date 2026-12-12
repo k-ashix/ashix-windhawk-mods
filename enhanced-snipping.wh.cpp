@@ -2,7 +2,7 @@
 // @id              enhanced-snipping
 // @name            Enhanced Snipping
 // @description     Modern freeze-frame snipping, Excalidraw-style vector sketch (shapes, smart arrows, rotation, labels, blur, step badges), Pin to Screen, native WinRT OCR, Eyedropper, and optional MP4 Screen Recorder
-// @version         V.2026.1012
+// @version         1.2026.1012
 // @author          Ashix
 // @github          https://github.com/k-ashix
 // @twitter         https://x.com/k_ashix
