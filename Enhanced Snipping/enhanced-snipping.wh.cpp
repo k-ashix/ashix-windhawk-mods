@@ -1765,6 +1765,7 @@ public:
         if (SUCCEEDED(dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, key * 0.5f, L"en-us", &fmt)) && fmt) {
             fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if (textFmtCache.size() >= 24) { SafeRelease(&textFmtCache.front().fmt); textFmtCache.erase(textFmtCache.begin()); }
             textFmtCache.push_back({ key, true, true, fmt });
             return fmt;
         }
@@ -3420,6 +3421,7 @@ struct OcrDonePayload {
     std::vector<OcrWordBox> words;
     bool autoBlurOnComplete = false;
     uint64_t sessionGen = 0;              // N04/N31: Recording-session generation token to reject stale OCR results
+    uint64_t ocrSessionGen = 0;           // FreezeCapture OCR generation token to reject stale cross-session/mode OCR results
     std::vector<uint32_t> capturedBgBits; // F22: Returned from background privacy capture
     int capturedBgW = 0;
     int capturedBgH = 0;
@@ -3440,6 +3442,7 @@ struct OcrTaskParams {
     float originY = 0.0f;
     bool autoBlurOnComplete = false;
     uint64_t sessionGen = 0;              // N04/N31: Session generation tag
+    uint64_t ocrSessionGen = 0;           // FreezeCapture OCR generation tag
 };
 
 // F13 + F14 + N17 + N18: Per-process private OCR temp directory with verified owner-only DACL & reparse-point check
@@ -4097,6 +4100,7 @@ DWORD WINAPI OcrWorkerProc(LPVOID param) {
     auto* payload = new OcrDonePayload{};
     payload->autoBlurOnComplete = p->autoBlurOnComplete;
     payload->sessionGen = p->sessionGen;
+    payload->ocrSessionGen = p->ocrSessionGen;
     bool extracted = false;
 
     // F22 + F23 + F26: Offload live privacy screen capture & alpha fixup off UI thread!
@@ -4987,6 +4991,7 @@ private:
             int bpStatsFailCount = 0;
             ULONGLONG bpEnteredMs = 0;
             std::vector<float> mixBuf;
+            std::vector<uint32_t> blurTmp1, blurTmp2;
 
             while (sess->running.load() && !g_stopping.load()) {
                 double now = g_clock.NowSec();
@@ -5093,16 +5098,17 @@ private:
                                         }
                                     } else {
                                         int rad = std::clamp(bInt * 2 + 2, 4, 20);
-                                        std::vector<uint32_t> tmp(static_cast<size_t>(bw) * static_cast<size_t>(bh));
-                                        std::vector<uint32_t> tmp2(static_cast<size_t>(bw) * static_cast<size_t>(bh));
+                                        size_t needPx = static_cast<size_t>(bw) * static_cast<size_t>(bh);
+                                        if (blurTmp1.size() < needPx) blurTmp1.resize(needPx);
+                                        if (blurTmp2.size() < needPx) blurTmp2.resize(needPx);
                                         for (int ly = 0; ly < bh; ++ly) {
                                             const uint32_t* row = framePx + static_cast<size_t>(h - 1 - (y0 + ly)) * static_cast<size_t>(w) + x0;
-                                            memcpy(tmp.data() + static_cast<size_t>(ly) * bw, row, static_cast<size_t>(bw) * 4);
+                                            memcpy(blurTmp1.data() + static_cast<size_t>(ly) * bw, row, static_cast<size_t>(bw) * 4);
                                         }
                                         for (int pass = 0; pass < 2; ++pass) {
                                             for (int ly = 0; ly < bh; ++ly) {
-                                                const uint32_t* sRow = tmp.data() + static_cast<size_t>(ly) * bw;
-                                                uint32_t* dRow = tmp2.data() + static_cast<size_t>(ly) * bw;
+                                                const uint32_t* sRow = blurTmp1.data() + static_cast<size_t>(ly) * bw;
+                                                uint32_t* dRow = blurTmp2.data() + static_cast<size_t>(ly) * bw;
                                                 for (int lx = 0; lx < bw; ++lx) {
                                                     int a = std::max(0, lx - rad), b = std::min(bw - 1, lx + rad);
                                                     uint32_t sr = 0, sg = 0, sbb = 0, cnt = static_cast<uint32_t>(b - a + 1);
@@ -5118,16 +5124,16 @@ private:
                                                     int a = std::max(0, ly - rad), b = std::min(bh - 1, ly + rad);
                                                     uint32_t sr = 0, sg = 0, sbb = 0, cnt = static_cast<uint32_t>(b - a + 1);
                                                     for (int k = a; k <= b; ++k) {
-                                                        uint32_t c = tmp2[static_cast<size_t>(k) * bw + lx];
+                                                        uint32_t c = blurTmp2[static_cast<size_t>(k) * bw + lx];
                                                         sbb += (c & 0xFFu); sg += ((c >> 8) & 0xFFu); sr += ((c >> 16) & 0xFFu);
                                                     }
-                                                    tmp[static_cast<size_t>(ly) * bw + lx] = 0xFF000000u | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sbb / cnt);
+                                                    blurTmp1[static_cast<size_t>(ly) * bw + lx] = 0xFF000000u | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sbb / cnt);
                                                 }
                                             }
                                         }
                                         for (int ly = 0; ly < bh; ++ly) {
                                             uint32_t* row = framePx + static_cast<size_t>(h - 1 - (y0 + ly)) * static_cast<size_t>(w) + x0;
-                                            memcpy(row, tmp.data() + static_cast<size_t>(ly) * bw, static_cast<size_t>(bw) * 4);
+                                            memcpy(row, blurTmp1.data() + static_cast<size_t>(ly) * bw, static_cast<size_t>(bw) * 4);
                                         }
                                     }
                                 }
@@ -5480,6 +5486,7 @@ public:
     bool recPrivacyFailClosedVeil = false; // F11: Full-region fail-closed veil while scanning or if OCR fails
     bool recWaitingForPrivacyOcr = false;
     uint64_t recSessionGen = 0; // N04: Monotonic recording-session generation for OCR gating
+    uint64_t ocrSessionGen = 0; // Monotonic FreezeCapture OCR generation for stale-result gating
     double recLastPrivacyScanSec = 0.0; // N20: Periodic live privacy re-scan cadence
     bool recStartingAsync = false;      // N14: True while MF encoder initializes asynchronously
     int recPrivacyConsecFails = 0;      // R03: Tolerate transient periodic OCR hiccups mid-recording
@@ -5983,7 +5990,16 @@ public:
         hasSelection = selectingRegion = hasFreeformCrop = hasCircleCrop = isFullScreenToggled = hasPrevCrop = hasHoveredWindow = false;
         showWindowPicker = toolbarManualHide = toolbarExpanded = showColorFlyout = showFillColorFlyout = showCustomSpectrum = showSettingsFlyout = showClearConfirm = hideToolFlyoutOnMore = false;
         activeCropHandle = CropHandle::None;
-        isDrawing = isTwoClickArrow = isDraggingShape = isLassoDragging = isEditingText = isErasing = eraserUndoPushed = isLaserDown = false;
+        isDrawing = isTwoClickArrow = isDraggingShape = isDraggingGroup = isCloningDrag = isLassoDragging = isEditingText = isErasing = eraserUndoPushed = isLaserDown = false;
+        activeShapeHandle = activeGroupHandle = -1;
+        hasSnapGuideX = hasSnapGuideY = false;
+        hoveredWindowHwnd = nullptr;
+        ++ocrSessionGen;
+        ocrExtracting = ocrDelayPending = false;
+        recPhase = RecPhase::None;
+        editingTextId = 0; textCaretPos = 0; textSelectAll = false; textLastActionWasTyping = false;
+        textUndoStack.clear(); textRedoStack.clear(); dragOrigGroup.clear();
+        toastText.clear(); toastStartSec = toastEndSec = toastFadeOutStartSec = 0.0;
         hoveredButton = pressedButton = focusedToolbarBtn = hoveredPreBtn = pressedPreBtn = hoveredFlyout = pressedFlyout = draggingSliderIdx = -1;
         hoverPillAlpha = dimBadgeT = dimBadgeAlpha = dimBadgeTarget = toolbarVisualW = 0.0f;
         hoverPillW = 0.0f; hoverPillDanger = false;
@@ -6160,6 +6176,7 @@ public:
         g_hookState.recPhase.store(static_cast<int>(RecPhase::None));
         g_hookState.recLaserEnabled.store(false);
         g_hookState.isLaserDown.store(false);
+        ++ocrSessionGen;
         ocrExtracting = false;
         ocrDelayPending = false;
         StopAnimTimer();
@@ -6198,6 +6215,13 @@ public:
         layoutFreshThisFrame = false;
         recTargetHwnd = nullptr;
         DestroyRecBar();
+        isDrawing = isTwoClickArrow = isDraggingShape = isDraggingGroup = isCloningDrag = isLassoDragging = isEditingText = isErasing = eraserUndoPushed = isLaserDown = false;
+        activeShapeHandle = activeGroupHandle = -1;
+        hasSnapGuideX = hasSnapGuideY = false;
+        hoveredWindowHwnd = nullptr;
+        editingTextId = 0; textCaretPos = 0; textSelectAll = false; textLastActionWasTyping = false;
+        textUndoStack.clear(); textRedoStack.clear(); dragOrigGroup.clear();
+        toastText.clear(); toastStartSec = toastEndSec = toastFadeOutStartSec = 0.0;
         shapes.clear(); undoStack.clear(); redoStack.clear(); undoTotalBytes = 0; redoTotalBytes = 0; laserTrail.clear(); freeformPoly.clear(); windowSnaps.clear(); selectedIds.clear(); ocrWords.clear(); showOcrOverlay = false; ocrOverlayFromAutoBlur = false; ocrAutoScanTriggered = false; nextStepNumber = 1;
     }
 
@@ -6249,11 +6273,10 @@ public:
         if (!tip || !tip[0]) { if (recTipHwnd) ShowWindow(recTipHwnd, SW_HIDE); return; }
         recTipText = tip;
         if (!recTipHwnd) {
-            static bool regTip = false;
-            if (!regTip) {
+            {
                 WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.lpfnWndProc = RecTipWndProc;
                 wc.hInstance = g_modInstance; wc.lpszClassName = L"WhPrtScnRecTipClass";
-                RegisterClassExW(&wc); regTip = true;
+                RegisterClassExW(&wc);
             }
             recTipHwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
                 L"WhPrtScnRecTipClass", L"", WS_POPUP, 0, 0, 120, 26, nullptr, nullptr, g_modInstance, this);
@@ -6341,6 +6364,11 @@ public:
         if (!g_recorder.StartAsync(recPendingReg, lastRecordedFile, recMuteMic, recMuteSys, g_settings.micDeviceName, recSessionGen)) {
             recStartingAsync = false;
             recPhase = RecPhase::Ready;
+            recLaserEnabled = false;
+            isLaserDown = false;
+            g_hookState.recPhase.store(static_cast<int>(RecPhase::Ready));
+            g_hookState.recLaserEnabled.store(false);
+            g_hookState.isLaserDown.store(false);
             DestroyRecBar();
             ShowToast(L"Recording failed to start (encoder unavailable)", 2.8);
             RequestRepaint();
@@ -6439,13 +6467,11 @@ public:
 
     void CreateRecBarWindow() {
         DestroyRecBar();
-        static bool regClass = false;
-        if (!regClass) {
+        {
             WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.lpfnWndProc = RecBarWndProc;
             wc.hInstance = g_modInstance; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
             wc.lpszClassName = L"WhPrtScnRecBarClass";
             RegisterClassExW(&wc);
-            regClass = true;
         }
         D2D1_RECT_F monLocal = GetActiveMonitorRect(true);
         int mL = static_cast<int>(monLocal.left) + vx, mT = static_cast<int>(monLocal.top) + vy;
@@ -7168,13 +7194,13 @@ public:
                 KillTimer(h, kPostRecTimerAnim);
                 KillTimer(h, kPostRecTimerStatus);
                 if (d && d->isTemporary && !d->filePath.empty()) {
-                    if (d->copiedToClipboard && g_hostWnd.load(std::memory_order_acquire)) {
+                    if (d->copiedToClipboard && !g_stopping.load() && g_hostWnd.load(std::memory_order_acquire)) {
                         // Keep file alive while CF_HDROP is on clipboard; HostWnd deletes it on WM_CLIPBOARDUPDATE.
                         auto* entry = new PendingClipTempRec{ d->filePath, d->copiedClipSeq };
                         if (!PostToHostWnd(WM_APP_TRACK_TEMP_CLIP_REC, 0, reinterpret_cast<LPARAM>(entry))) {
                             delete entry;
                         }
-                    } else if (!d->keepFileOnClose) {
+                    } else if (!d->keepFileOnClose || (d->copiedToClipboard && g_stopping.load())) {
                         DeleteFileW(d->filePath.c_str());
                     }
                 }
@@ -7236,14 +7262,13 @@ public:
 
         // Show the Post-Recording Flyout IMMEDIATELY in Saving state (zero blank screen!),
         // then finalize the MP4 on a background worker and transition live to Ready.
-        static std::once_flag regReviewOnce;
-        std::call_once(regReviewOnce, []() {
+        {
             WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.style = CS_HREDRAW | CS_VREDRAW;
             wc.lpfnWndProc = PostRecWndProc;
             wc.hInstance = g_modInstance; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
             wc.lpszClassName = L"WhPrtScnPostRecReview";
             RegisterClassExW(&wc);
-        });
+        }
         auto* data = new PostRecData{};
         data->filePath = p->filePath;
         data->durationSec = dur;
@@ -7259,13 +7284,8 @@ public:
         MONITORINFO mi{}; mi.cbSize = sizeof(mi);
         float monSc = 1.0f;
         if (mon) {
-            using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-            static GetDpiForMonitorFn pGetDpi = []() -> GetDpiForMonitorFn {
-                HMODULE sh = LoadLibraryW(L"shcore.dll");
-                return sh ? reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(sh, "GetDpiForMonitor")) : nullptr;
-            }();
             UINT dx = 96, dy = 96;
-            if (pGetDpi && SUCCEEDED(pGetDpi(mon, 0, &dx, &dy)) && dx >= 72) monSc = std::max(1.0f, static_cast<float>(dx) / 96.0f);
+            if (auto pGetDpi = GetDpiForMonitorProc(); pGetDpi && SUCCEEDED(pGetDpi(mon, 0, &dx, &dy)) && dx >= 72) monSc = std::max(1.0f, static_cast<float>(dx) / 96.0f);
         }
         int rw = static_cast<int>(std::round(380.0f * monSc));
         int rh = static_cast<int>(std::round(238.0f * monSc));
@@ -7332,6 +7352,7 @@ public:
     // ------------------------------------------------------------------------
 
     bool CaptureVirtualDesktop() {
+        if (frozenDib) { DeleteObject(frozenDib); frozenDib = nullptr; frozenBits = nullptr; }
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         size_t imgBytes = 0;
         if (!CheckedImageBytes(vw, vh, 4, imgBytes)) return false;
@@ -7446,8 +7467,13 @@ public:
                 if (!hwnd) return false;
                 if (recPhase == RecPhase::Recording || recPhase == RecPhase::Paused) {
                     SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                    SetTimer(hwnd, kTimerRecTick, 250, nullptr);
                 }
+                if (animating) SetTimer(hwnd, kTimerAnim, ComputeNativeAnimIntervalMs(), nullptr);
                 ShowWindow(hwnd, keepPass ? SW_SHOWNOACTIVATE : SW_SHOW);
+                if (recBarHwnd && IsWindow(recBarHwnd)) {
+                    SetWindowPos(recBarHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
             }
             HDC screenDC = GetDC(nullptr);
             layeredDC = CreateCompatibleDC(screenDC);
@@ -7455,33 +7481,39 @@ public:
             bmi.bmiHeader.biWidth = vw; bmi.bmiHeader.biHeight = -vh; bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB;
             layeredDib = CreateDIBSection(screenDC, &bmi, DIB_RGB_COLORS, &layeredBits, nullptr, 0);
             ReleaseDC(nullptr, screenDC);
-            if (!layeredDC || !layeredDib || !layeredBits) return false;
+            if (!layeredDC || !layeredDib || !layeredBits) { ReleaseDeviceResources(); return false; }
             oldLayeredBmp = SelectObject(layeredDC, layeredDib);
             D2D1_RENDER_TARGET_PROPERTIES dcProps = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
-            if (FAILED(renderer.factory->CreateDCRenderTarget(&dcProps, &dcRT))) return false;
+            if (FAILED(renderer.factory->CreateDCRenderTarget(&dcProps, &dcRT))) { ReleaseDeviceResources(); return false; }
             dcRT->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            if (FAILED(dcRT->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush))) return false;
+            if (FAILED(dcRT->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush))) { ReleaseDeviceResources(); return false; }
         } else {
             D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
             D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(static_cast<UINT32>(vw), static_cast<UINT32>(vh)), D2D1_PRESENT_OPTIONS_IMMEDIATELY);
-            if (FAILED(renderer.factory->CreateHwndRenderTarget(rtProps, hwndProps, &rt))) return false;
+            if (FAILED(renderer.factory->CreateHwndRenderTarget(rtProps, hwndProps, &rt))) { ReleaseDeviceResources(); return false; }
             rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            if (FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush))) return false;
+            if (FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush))) { ReleaseDeviceResources(); return false; }
             size_t bmpBytes = 0; uint32_t bmpStride = 0;
-            if (!CheckedImageBytes(vw, vh, 4, bmpBytes, &bmpStride)) return false;
+            if (!CheckedImageBytes(vw, vh, 4, bmpBytes, &bmpStride)) { ReleaseDeviceResources(); return false; }
             D2D1_BITMAP_PROPERTIES bmpProps = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
-            if (FAILED(rt->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(vw), static_cast<UINT32>(vh)), frozenBits, bmpStride, bmpProps, &frozenBitmap))) return false;
+            if (FAILED(rt->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(vw), static_cast<UINT32>(vh)), frozenBits, bmpStride, bmpProps, &frozenBitmap))) { ReleaseDeviceResources(); return false; }
         }
         RebuildFontsForDpi();
         return true;
     }
 
-    float GetMonitorDpiScaleAt(float refX, float refY) const {
-        using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-        static GetDpiForMonitorFn pGetDpiForMonitor = []() -> GetDpiForMonitorFn {
-            HMODULE shcore = LoadLibraryW(L"shcore.dll");
-            return shcore ? reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor")) : nullptr;
+    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static GetDpiForMonitorFn GetDpiForMonitorProc() {
+        static GetDpiForMonitorFn pFn = []() -> GetDpiForMonitorFn {
+            HMODULE sh = GetModuleHandleW(L"shcore.dll");
+            if (!sh) sh = LoadLibraryW(L"shcore.dll");
+            return sh ? reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(sh, "GetDpiForMonitor")) : nullptr;
         }();
+        return pFn;
+    }
+
+    float GetMonitorDpiScaleAt(float refX, float refY) const {
+        auto pGetDpiForMonitor = GetDpiForMonitorProc();
         POINT pt{ static_cast<LONG>(std::round(refX)) + vx, static_cast<LONG>(std::round(refY)) + vy };
         HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         if (mon && pGetDpiForMonitor) {
@@ -8963,6 +8995,7 @@ public:
         params->originX = static_cast<float>(cropX);
         params->originY = static_cast<float>(cropY);
         params->autoBlurOnComplete = autoBlurOnComplete;
+        params->ocrSessionGen = ++ocrSessionGen;
         HANDLE th = CreateThread(nullptr, 0, OcrWorkerProc, params, 0, nullptr);
         if (th) TrackAuxThread(th);
         else { delete params; ocrExtracting = false; }
@@ -10192,14 +10225,12 @@ public:
         int sy = (hasSelection ? (static_cast<int>(std::round(cropRect.top)) + vy) : vy) - fp;
         Close();
 
-        static bool regPinned = false;
-        if (!regPinned) {
+        {
             WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
             wc.lpfnWndProc = PinnedSnapWndProc;
             wc.hInstance = g_modInstance; wc.hCursor = LoadCursorW(nullptr, IDC_SIZEALL);
             wc.lpszClassName = L"WhEnhancedSnipPinnedSnap";
             RegisterClassExW(&wc);
-            regPinned = true;
         }
         auto* data = new PinnedSnapData{};
         data->dib = dib;
@@ -14285,14 +14316,19 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         case WM_APP_OCR_DONE: {
             std::unique_ptr<OcrDonePayload> payload(reinterpret_cast<OcrDonePayload*>(lParam));
-            if (g_overlay.active) {
-                if (payload && payload->sessionGen != 0) {
-                    // R02 + N04/N31: Gate sessionGen strictly for live recording privacy scans (never drop FreezeCapture Auto-Blur where sessionGen == 0!)
-                    if (payload->sessionGen != g_overlay.recSessionGen) return 0;
+            if (g_overlay.active && payload) {
+                if (payload->sessionGen != 0) {
+                    // Live recording privacy scan: must match active recording phase & generation
+                    if ((g_overlay.recPhase != RecPhase::Recording && g_overlay.recPhase != RecPhase::Paused) ||
+                        payload->sessionGen != g_overlay.recSessionGen) return 0;
+                } else {
+                    // FreezeCapture OCR scan: must match active FreezeCapture mode & ocrSessionGen
+                    if (g_overlay.mode != OverlayMode::FreezeCapture ||
+                        payload->ocrSessionGen != g_overlay.ocrSessionGen) return 0;
                 }
                 g_overlay.ocrExtracting = false;
                 g_overlay.ocrDelayPending = false;
-                if (g_overlay.recPhase == RecPhase::Recording || g_overlay.recPhase == RecPhase::Paused) {
+                if (payload->sessionGen != 0 && (g_overlay.recPhase == RecPhase::Recording || g_overlay.recPhase == RecPhase::Paused)) {
                     g_overlay.recPrivacyScanning = false;
                     bool ocrSucceeded = (wParam != 0) && (payload != nullptr);
                     if (ocrSucceeded && g_overlay.recPrivacyBlur) {
@@ -14570,27 +14606,28 @@ DWORD WINAPI HookThreadProc(LPVOID) {
 DWORD WINAPI WorkerThreadProc(LPVOID) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    HRESULT workerCoHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool workerCoInited = SUCCEEDED(workerCoHr);
     g_clock.Init();
     LoadSettings();
 
     WNDCLASSEXW hostWc{}; hostWc.cbSize = sizeof(hostWc); hostWc.lpfnWndProc = HostWndProc;
     hostWc.hInstance = g_modInstance; hostWc.lpszClassName = kHostClassName;
     if (!RegisterClassExW(&hostWc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-        SetEvent(g_initDoneEvent); CoUninitialize(); return 1;
+        SetEvent(g_initDoneEvent); if (workerCoInited) CoUninitialize(); return 1;
     }
 
     // CS_DBLCLKS enabled so double-click 2-point Arrow mode works cleanly!
     WNDCLASSEXW ovWc{}; ovWc.cbSize = sizeof(ovWc); ovWc.style = CS_DBLCLKS; ovWc.lpfnWndProc = OverlayWndProc;
     ovWc.hInstance = g_modInstance; ovWc.hCursor = nullptr; ovWc.lpszClassName = kOverlayClassName;
     if (!RegisterClassExW(&ovWc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-        UnregisterClassW(kHostClassName, g_modInstance); SetEvent(g_initDoneEvent); CoUninitialize(); return 1;
+        UnregisterClassW(kHostClassName, g_modInstance); SetEvent(g_initDoneEvent); if (workerCoInited) CoUninitialize(); return 1;
     }
 
     HWND hostHwnd = CreateWindowExW(0, kHostClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_modInstance, nullptr);
     if (!hostHwnd) {
         UnregisterClassW(kOverlayClassName, g_modInstance); UnregisterClassW(kHostClassName, g_modInstance);
-        SetEvent(g_initDoneEvent); CoUninitialize(); return 1;
+        SetEvent(g_initDoneEvent); if (workerCoInited) CoUninitialize(); return 1;
     }
     g_hostWnd.store(hostHwnd, std::memory_order_release);
     AddClipboardFormatListener(hostHwnd);
@@ -14615,7 +14652,7 @@ DWORD WINAPI WorkerThreadProc(LPVOID) {
         HWND hFail = g_hostWnd.exchange(nullptr, std::memory_order_acq_rel);
         if (hFail) DestroyWindow(hFail);
         UnregisterClassW(kOverlayClassName, g_modInstance); UnregisterClassW(kHostClassName, g_modInstance);
-        SetEvent(g_initDoneEvent); CoUninitialize(); return 1;
+        SetEvent(g_initDoneEvent); if (workerCoInited) CoUninitialize(); return 1;
     }
 
     g_initSuccess.store(true);
@@ -14626,6 +14663,20 @@ DWORD WINAPI WorkerThreadProc(LPVOID) {
 
     // F03 + F29 + N16: Invalidate g_hostWnd under g_hostWndMtx so no worker can post during/after teardown.
     { std::lock_guard<std::mutex> lk(g_hostWndMtx); g_hostWnd.store(nullptr, std::memory_order_release); }
+    // Drain any queued heap-allocated LPARAM payloads posted before WM_QUIT so zero memory leaks on unload
+    {
+        MSG qm{};
+        while (PeekMessageW(&qm, nullptr, WM_APP_OCR_DONE, WM_APP_OCR_DONE, PM_REMOVE)) {
+            delete reinterpret_cast<OcrDonePayload*>(qm.lParam);
+        }
+        while (PeekMessageW(&qm, nullptr, WM_APP_TRACK_TEMP_CLIP_REC, WM_APP_TRACK_TEMP_CLIP_REC, PM_REMOVE)) {
+            auto* entry = reinterpret_cast<PendingClipTempRec*>(qm.lParam);
+            if (entry) {
+                if (!entry->path.empty()) DeleteFileW(entry->path.c_str());
+                delete entry;
+            }
+        }
+    }
     if (g_hookThread) {
         if (g_hookThreadId) PostThreadMessageW(g_hookThreadId, WM_QUIT, 0, 0);
         if (WaitForSingleObject(g_hookThread, 2500) == WAIT_TIMEOUT) {
@@ -14638,15 +14689,17 @@ DWORD WINAPI WorkerThreadProc(LPVOID) {
     SketchOverlay::DestroyAllPinnedWindows();
     g_overlay.Close();
     JoinAllAuxThreads(4500);
+    SweepPendingClipTempRecs(false);
     SweepOcrTempDir();
     g_diag.LogSummary(L"ModUninit");
     UnregisterClassW(L"WhPrtScnRecBarClass", g_modInstance);
     UnregisterClassW(L"WhPrtScnRecTipClass", g_modInstance);
     UnregisterClassW(L"WhPrtScnPostRecReview", g_modInstance);
     UnregisterClassW(L"WhEnhancedSnipPinnedSnap", g_modInstance);
+    if (IsWindow(hostHwnd)) DestroyWindow(hostHwnd);
     UnregisterClassW(kOverlayClassName, g_modInstance);
     UnregisterClassW(kHostClassName, g_modInstance);
-    CoUninitialize();
+    if (workerCoInited) CoUninitialize();
     return 0;
 }
 
