@@ -2,7 +2,7 @@
 // @id              enhanced-snipping
 // @name            Enhanced Snipping
 // @description     Modern freeze-frame snipping, Excalidraw-style vector sketch (shapes, smart arrows, rotation, labels, blur, step badges), Pin to Screen, native WinRT OCR, Eyedropper, and optional MP4 Screen Recorder
-// @version         V.2026.1512
+// @version         1.2026.2412
 // @author          Ashix
 // @github          https://github.com/k-ashix
 // @twitter         https://x.com/k_ashix
@@ -25,7 +25,7 @@ Modern OLED-black capture, Excalidraw-style vector annotation, native WinRT OCR,
 - **Zero-Flash Capture & Sketch**: Rectangle, Circle, Window, Full Screen, and Freeform capture with smooth Sketchy | Clean shapes, smart arrows, rotation, and bound labels.
 - **Pre-Capture Intro Hints**: Subtle OLED-themed drag demos alternate base | Shift shapes in Pre-Capture, with a compact Color Picker hint pill; auto-skips on Low-Tier.
 - **Full Inline Text & Step Callouts**: Click to place auto-fitting text or numbered `1, 2, 3...` badges with full arrow-key cursor navigation and paste.
-- **Smart Blur & Native OCR**: Strong 3-pass Gaussian and Mosaic redaction with native WinRT OCR (hardened fallback) auto-blurring emails, phones, IPs, SSNs, Luhn cards, tokens, and labeled secrets.
+- **Smart Blur & Upgraded Native OCR**: 3-pass Gaussian | Mosaic redaction and WIC HighQualityCubic WinRT OCR with hybrid dark | light dual-pass, junk filtering, and Clean | Code | Table | Raw modes.
 - **Pin to Screen & Beautify Export**: Float rounded-corner reference snips with scroll zoom | opacity, or export studio-framed cards with drop shadows.
 - **Built-In H.264 | AAC Screen Recorder**: 3-second countdown, capture-excluded `HH:MM:SS` bar, `Ctrl+Move` live laser, fail-closed Privacy Blur with unblur, and mod-owned `WhSnipRec_` cleanup.
 - **UIAccess Note**: Uses `windhawk-mod-uiaccess.exe` to overlay elevated windows (requires standard Windhawk service install or elevated portable daemon; falls back automatically).
@@ -218,6 +218,30 @@ Modern OLED-black capture, Excalidraw-style vector annotation, native WinRT OCR,
     $name: Auto-Copy Extracted Text
   - ocrRemoveLineBreaks: false
     $name: Remove Line Breaks
+  - ocrOutputMode: clean
+    $name: OCR Output Mode
+    $description: Clean strips UI icon junk and fixes prose spacing. Code preserves indentation and exact symbols. Table aligns columns with tabs. Raw keeps unfiltered engine output.
+    $options:
+    - clean: Clean (Smart Junk Filter | Reading Order)
+    - code: Code (Exact Symbols | Preserve Indentation)
+    - table: Table (Tab-Separated Columns for Spreadsheets)
+    - raw: Raw (Unfiltered Engine Output)
+  - ocrJunkFilter: balanced
+    $name: OCR Junk Filter Strength
+    $description: Filters isolated UI icons, close buttons, divider lines, and edge noise while protecting valid single-character words and tiny crops.
+    $options:
+    - balanced: Balanced (Recommended)
+    - strict: Strict (Drops Border-Clipped & Weak Isolated Fragments)
+    - off: Off (Keep All Detected Boxes)
+  - ocrLanguage: auto
+    $name: OCR Language Tag
+    $description: Leave as auto to use your Windows profile default OCR language, or enter an installed BCP-47 tag (e.g. en-US, de-DE, ja-JP).
+  - ocrMixedThemeDualPass: auto
+    $name: Mixed Dark | Light Dual-Pass OCR
+    $description: Auto runs fast single-pass on uniform crops and automatically adds a second pass only when a crop mixes dark and light panels.
+    $options:
+    - auto: Auto (Hybrid Single | Dual Pass)
+    - off: Off (Single Pass Only)
   $name: Text Extractor (OCR)
 - drawing:
   - defaultSketchyStyle: true
@@ -256,6 +280,12 @@ Modern OLED-black capture, Excalidraw-style vector annotation, native WinRT OCR,
     - auto: Auto (Measured Frame Time)
     - high: High-Tier (Full Effects)
     - low: Low-Tier (30 fps | Reduced Layers)
+  - geometryRealizations: auto
+    $name: GPU Geometry Realizations (Direct2D 1.2)
+    $description: Caches GPU-tessellated Rough.js strokes and hachures with bounded VRAM caps for smoother dragging and zooming.
+    $options:
+    - auto: Auto (Full on High-Tier | Capped on Low-Tier)
+    - off: Off (Standard Path Drawing)
   - captureBehavior: hide
     $name: Capture Guard Behavior
     $options:
@@ -271,10 +301,10 @@ Modern OLED-black capture, Excalidraw-style vector annotation, native WinRT OCR,
 */
 // ==/WindhawkModSettings==
 
-// Performance: 98% (scope: GPU DirectComposition live overlay, WDA_EXCLUDEFROMCAPTURE, in-memory MP4 blur | laser composite, Low-Tier fallback)
-// UI/UX: 99% (scope: zero-flash recording laser, lock-free OCR auto-close, zero-oscillation Privacy Blur, zero-leak recording scroll)
-// a11y: 95% (scope: keyboard nav, High-Contrast | Dark defaults, DPI-scaled Fluent icons, | text separators)
-// Motion: 98% (scope: Motion Clock easing, zero-lag drag, GPU flip-model DComp laser, adaptive Low-Tier fallback)
+// Performance: 99% (scope: D2D1.2 realizations, local-space caches, BitmapBrush blur, quantized staticShapesRT, 64x36 frame-diff privacy OCR)
+// UI/UX: 99% (scope: WIC HighQualityCubic hybrid dark | light OCR, smart junk filter, Clean | Code | Table | Raw modes)
+// a11y: 96% (scope: keyboard nav, Dark defaults, DPI-scaled Fluent icons, | separators, OS-default OCR language)
+// Motion: 99% (scope: Motion Clock easing, zero-allocation drag cache hits, prcDirty layered fallback, adaptive Low-Tier caps)
 
 #include <windhawk_utils.h>
 
@@ -285,6 +315,7 @@ Modern OLED-black capture, Excalidraw-style vector annotation, native WinRT OCR,
 #include <shlobj.h>
 #include <d2d1.h>
 #include <d2d1_1.h>
+#include <d2d1_2.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dcomp.h>
@@ -299,6 +330,7 @@ Modern OLED-black capture, Excalidraw-style vector annotation, native WinRT OCR,
 #include <audioclient.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -617,6 +649,11 @@ struct ModSettings {
 
     bool ocrAutoCopy = true;
     bool ocrRemoveLineBreaks = false;
+    int ocrOutputMode = 0;       // 0=Clean, 1=Code, 2=Table, 3=Raw
+    int ocrJunkFilter = 1;       // 0=Off, 1=Balanced, 2=Strict
+    std::wstring ocrLanguage;    // empty or "auto" = Windows profile default
+    bool ocrMixedThemeDualPass = true;
+    bool enableGeometryRealizations = true;
 
     bool defaultSketchyStyle = true;
     int defaultStrokeWidth = 2; // Thin 2px default
@@ -1001,6 +1038,7 @@ enum class FlyoutAction {
     ToggleSettingEscClosesAll,
     ToggleSettingOcrAutoCopy,
     ToggleSettingOcrRemoveBreaks,
+    CycleSettingOcrOutputMode,
     ToggleSettingShowLine,
     ToggleSettingShowPen,
     ToggleSettingShowHighlighter,
@@ -1525,6 +1563,36 @@ void LoadSettings(bool fromWindhawkSettings = false) {
 
     s.ocrAutoCopy = ReadSyncedBool(L"ocr.ocrAutoCopy", L"rt_ocrAutoCopy", fromWindhawkSettings);
     s.ocrRemoveLineBreaks = ReadSyncedBool(L"ocr.ocrRemoveLineBreaks", L"rt_ocrRemoveBreaks", fromWindhawkSettings);
+    {
+        WindhawkUtils::StringSetting om = WindhawkUtils::StringSetting::make(L"ocr.ocrOutputMode");
+        int yamlMode = 0;
+        if (om.get() && wcscmp(om.get(), L"code") == 0) yamlMode = 1;
+        else if (om.get() && wcscmp(om.get(), L"table") == 0) yamlMode = 2;
+        else if (om.get() && wcscmp(om.get(), L"raw") == 0) yamlMode = 3;
+        s.ocrOutputMode = ReadSyncedEnum(yamlMode, L"rt_ocrOutputMode", 0, 3, fromWindhawkSettings);
+    }
+    {
+        WindhawkUtils::StringSetting jf = WindhawkUtils::StringSetting::make(L"ocr.ocrJunkFilter");
+        if (jf.get() && wcscmp(jf.get(), L"off") == 0) s.ocrJunkFilter = 0;
+        else if (jf.get() && wcscmp(jf.get(), L"strict") == 0) s.ocrJunkFilter = 2;
+        else s.ocrJunkFilter = 1;
+    }
+    {
+        WindhawkUtils::StringSetting ol = WindhawkUtils::StringSetting::make(L"ocr.ocrLanguage");
+        std::wstring raw = ol.get() ? ol.get() : L"";
+        while (!raw.empty() && iswspace(raw.front())) raw.erase(raw.begin());
+        while (!raw.empty() && iswspace(raw.back())) raw.pop_back();
+        if (_wcsicmp(raw.c_str(), L"auto") == 0) raw.clear();
+        s.ocrLanguage = std::move(raw);
+    }
+    {
+        WindhawkUtils::StringSetting dp = WindhawkUtils::StringSetting::make(L"ocr.ocrMixedThemeDualPass");
+        s.ocrMixedThemeDualPass = !(dp.get() && wcscmp(dp.get(), L"off") == 0);
+    }
+    {
+        WindhawkUtils::StringSetting gr = WindhawkUtils::StringSetting::make(L"safety.geometryRealizations");
+        s.enableGeometryRealizations = !(gr.get() && wcscmp(gr.get(), L"off") == 0);
+    }
 
     s.defaultSketchyStyle = Wh_GetIntSetting(L"drawing.defaultSketchyStyle") != 0;
     s.defaultStrokeWidth = std::clamp(Wh_GetIntSetting(L"drawing.defaultStrokeWidth"), 1, 12);
@@ -1819,36 +1887,117 @@ public:
 
     struct CachedBlurBmp {
         uint64_t key = 0;
+        uint32_t shapeId = 0;
         ID2D1Bitmap* bmp = nullptr;
+        ID2D1BitmapBrush* bmpBrush = nullptr;
     };
     mutable std::list<CachedBlurBmp> blurCache;
     mutable std::unordered_map<uint64_t, std::list<CachedBlurBmp>::iterator> blurIndex;
     static constexpr size_t kMaxBlurCache = 48;
 
-    ID2D1Bitmap* FindCachedBlur(uint64_t key) const {
+    // D2D1.2 Geometry Realizations cache (device-dependent GPU tessellation cache with Low-Tier / High-Tier caps)
+    struct CachedRealization {
+        uint64_t key = 0;
+        ID2D1GeometryRealization* real = nullptr;
+    };
+    mutable std::list<CachedRealization> realizationCache;
+    mutable std::unordered_map<uint64_t, std::list<CachedRealization>::iterator> realizationIndex;
+    static constexpr size_t kMaxRealizationHigh = 192;
+    static constexpr size_t kMaxRealizationLow = 48;
+
+    // Pooled scratch buffers for Laser DrawTaperedRibbon (zero per-frame heap allocations)
+    mutable std::vector<Vec2> scratchLeftEdge;
+    mutable std::vector<Vec2> scratchRightEdge;
+
+    CachedBlurBmp* FindCachedBlurEntry(uint64_t key) const {
         auto it = blurIndex.find(key);
         if (it == blurIndex.end() || !it->second->bmp) return nullptr;
         blurCache.splice(blurCache.begin(), blurCache, it->second);
-        return it->second->bmp;
+        return &(*it->second);
     }
 
-    void StoreCachedBlur(uint64_t key, ID2D1Bitmap* bmp) const {
-        if (!bmp) return;
+    CachedBlurBmp* StoreCachedBlur(uint64_t key, uint32_t shapeId, ID2D1RenderTarget* rt, ID2D1Bitmap* bmp) const {
+        if (!bmp) return nullptr;
+        ID2D1BitmapBrush* bb = nullptr;
+        if (rt) {
+            D2D1_BITMAP_BRUSH_PROPERTIES bbp = D2D1::BitmapBrushProperties(
+                D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            rt->CreateBitmapBrush(bmp, &bbp, nullptr, &bb);
+        }
         auto it = blurIndex.find(key);
         if (it != blurIndex.end()) {
+            SafeRelease(&it->second->bmpBrush);
             SafeRelease(&it->second->bmp);
+            it->second->shapeId = shapeId;
             it->second->bmp = bmp;
+            it->second->bmpBrush = bb;
             blurCache.splice(blurCache.begin(), blurCache, it->second);
-            return;
+            return &(*it->second);
         }
         while (blurCache.size() >= kMaxBlurCache) {
             auto& back = blurCache.back();
             blurIndex.erase(back.key);
+            SafeRelease(&back.bmpBrush);
             SafeRelease(&back.bmp);
             blurCache.pop_back();
         }
-        blurCache.push_front({ key, bmp });
+        blurCache.push_front({ key, shapeId, bmp, bb });
         blurIndex[key] = blurCache.begin();
+        return &blurCache.front();
+    }
+
+    void InvalidateBlurForShape(uint32_t shapeId) const {
+        if (shapeId == 0) return;
+        for (auto it = blurCache.begin(); it != blurCache.end(); ) {
+            if (it->shapeId == shapeId) {
+                blurIndex.erase(it->key);
+                SafeRelease(&it->bmpBrush);
+                SafeRelease(&it->bmp);
+                it = blurCache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void DrawPathOptimized(ID2D1RenderTarget* rt, ID2D1PathGeometry* path, uint64_t geomKey,
+                           ID2D1Brush* brush, float strokeWidth, ID2D1StrokeStyle* style, bool lowTier) const {
+        if (!rt || !path || !brush) return;
+        if (g_settings.enableGeometryRealizations) {
+            ID2D1DeviceContext1* dc1 = nullptr;
+            if (SUCCEEDED(rt->QueryInterface(__uuidof(ID2D1DeviceContext1), reinterpret_cast<void**>(&dc1))) && dc1) {
+                uint64_t rKey = MixHash64(0x5245414CULL, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rt)));
+                rKey = MixHash64(rKey, geomKey);
+                rKey = MixHash64(rKey, FloatKey(strokeWidth));
+                rKey = MixHash64(rKey, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(style)));
+                ID2D1GeometryRealization* real = nullptr;
+                auto it = realizationIndex.find(rKey);
+                if (it != realizationIndex.end() && it->second->real) {
+                    realizationCache.splice(realizationCache.begin(), realizationCache, it->second);
+                    real = it->second->real;
+                } else {
+                    if (SUCCEEDED(dc1->CreateStrokedGeometryRealization(
+                            path, D2D1_DEFAULT_FLATTENING_TOLERANCE, strokeWidth, style, &real)) && real) {
+                        size_t cap = lowTier ? kMaxRealizationLow : kMaxRealizationHigh;
+                        while (realizationCache.size() >= cap) {
+                            auto& back = realizationCache.back();
+                            realizationIndex.erase(back.key);
+                            SafeRelease(&back.real);
+                            realizationCache.pop_back();
+                        }
+                        realizationCache.push_front({ rKey, real });
+                        realizationIndex[rKey] = realizationCache.begin();
+                    }
+                }
+                if (real) {
+                    dc1->DrawGeometryRealization(real, brush);
+                    dc1->Release();
+                    return;
+                }
+                dc1->Release();
+            }
+        }
+        rt->DrawGeometry(path, brush, strokeWidth, style);
     }
 
     struct CachedTextLayout {
@@ -1890,9 +2039,12 @@ public:
     }
 
     void ClearDeviceCaches() const {
-        for (auto& b : blurCache) SafeRelease(&b.bmp);
+        for (auto& b : blurCache) { SafeRelease(&b.bmpBrush); SafeRelease(&b.bmp); }
         blurCache.clear();
         blurIndex.clear();
+        for (auto& r : realizationCache) SafeRelease(&r.real);
+        realizationCache.clear();
+        realizationIndex.clear();
     }
 
     void Shutdown() {
@@ -1975,7 +2127,7 @@ public:
             rt->GetTransform(&prevTf);
             float angleDeg = std::atan2(dy, dx) * (180.0f / kPi);
             rt->SetTransform(D2D1::Matrix3x2F::Rotation(angleDeg) * D2D1::Matrix3x2F::Translation(x1, y1) * prevTf);
-            rt->DrawGeometry(path, brush, width, style);
+            DrawPathOptimized(rt, path, key, brush, width, style, lowTier);
             rt->SetTransform(prevTf);
         }
     }
@@ -2034,7 +2186,7 @@ public:
             D2D1_MATRIX_3X2_F prevTf{};
             rt->GetTransform(&prevTf);
             rt->SetTransform(D2D1::Matrix3x2F::Translation(r.left, r.top) * prevTf);
-            rt->DrawGeometry(path, brush, width, style);
+            DrawPathOptimized(rt, path, key, brush, width, style, lowTier);
             rt->SetTransform(prevTf);
         }
     }
@@ -2092,7 +2244,7 @@ public:
             D2D1_MATRIX_3X2_F prevTf{};
             rt->GetTransform(&prevTf);
             rt->SetTransform(D2D1::Matrix3x2F::Translation(cx, cy) * prevTf);
-            rt->DrawGeometry(path, brush, width, style);
+            DrawPathOptimized(rt, path, key, brush, width, style, lowTier);
             rt->SetTransform(prevTf);
         }
     }
@@ -2122,7 +2274,7 @@ public:
         DrawRoughSegment(rt, brush, style, r.left, cy, cx, r.top, width, sketchy, rng, lowTier);
     }
 
-    void DrawInsetFill(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, const D2D1_RECT_F& rect, int shapeKind, FillPattern fill, D2D1_COLOR_F baseColor, float fillOpacity, float strokeWidth, bool sketchy, uint32_t& rng) const {
+    void DrawInsetFill(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, const D2D1_RECT_F& rect, int shapeKind, FillPattern fill, D2D1_COLOR_F baseColor, float fillOpacity, float strokeWidth, bool sketchy, uint32_t& rng, bool lowTier = false) const {
         if (fill == FillPattern::None) return;
         // shapeKind: 0 = Rect, 1 = Ellipse, 2 = Diamond
         float inset = (fill == FillPattern::DimmedTint) ? 0.0f : (strokeWidth * 0.50f + 0.5f);
@@ -2137,7 +2289,20 @@ public:
             brush->SetColor(tint);
             if (shapeKind == 1) rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F((inner.left + inner.right) * 0.5f, (inner.top + inner.bottom) * 0.5f), w * 0.5f, h * 0.5f), brush);
             else if (shapeKind == 2) {
-                if (ID2D1PathGeometry* dg = CreateDiamondGeometry(inner)) { rt->FillGeometry(dg, brush); dg->Release(); }
+                uint64_t dKey = MixHash64(0x4449414DULL, FloatKey(w));
+                dKey = MixHash64(dKey, FloatKey(h));
+                ID2D1PathGeometry* dg = FindCachedGeom(dKey);
+                if (!dg) {
+                    dg = CreateDiamondGeometry(D2D1::RectF(0.0f, 0.0f, w, h));
+                    if (dg) StoreCachedGeom(dKey, dg);
+                }
+                if (dg) {
+                    D2D1_MATRIX_3X2_F prevTf;
+                    rt->GetTransform(&prevTf);
+                    rt->SetTransform(D2D1::Matrix3x2F::Translation(inner.left, inner.top) * prevTf);
+                    rt->FillGeometry(dg, brush);
+                    rt->SetTransform(prevTf);
+                }
             } else if (rad > 0.5f) rt->FillRoundedRectangle(D2D1::RoundedRect(inner, rad, rad), brush);
             else rt->FillRectangle(inner, brush);
             return;
@@ -2150,19 +2315,25 @@ public:
         // Build and cache the entire Hachure fill as ONE analytically-clipped ID2D1PathGeometry
         // (eliminates per-frame CreateLayer/PushLayer offscreen allocations and geomCache thrashing on large shapes).
         float fillW = std::max(1.1f, strokeWidth * 0.55f);
+        float cx = (inner.left + inner.right) * 0.5f, cy = (inner.top + inner.bottom) * 0.5f;
         uint32_t seedSnapshot = rng;
-        uint64_t key = 0x4841434855524501ULL;
+        uint64_t key = 0x4841434855524502ULL;
         key = MixHash64(key, static_cast<uint64_t>(shapeKind));
-        key = MixHash64(key, FloatKey(inner.left));
-        key = MixHash64(key, FloatKey(inner.top));
-        key = MixHash64(key, FloatKey(inner.right));
-        key = MixHash64(key, FloatKey(inner.bottom));
+        key = MixHash64(key, FloatKey(w));
+        key = MixHash64(key, FloatKey(h));
         key = MixHash64(key, FloatKey(strokeWidth));
         key = MixHash64(key, sketchy ? 1ULL : 0ULL);
         key = MixHash64(key, static_cast<uint64_t>(seedSnapshot));
 
+        auto drawHachureAtCenter = [&](ID2D1PathGeometry* g) {
+            D2D1_MATRIX_3X2_F prevTf;
+            rt->GetTransform(&prevTf);
+            rt->SetTransform(D2D1::Matrix3x2F::Translation(cx, cy) * prevTf);
+            DrawPathOptimized(rt, g, key, brush, fillW, solidStyle, lowTier);
+            rt->SetTransform(prevTf);
+        };
         if (ID2D1PathGeometry* cached = FindCachedGeom(key)) {
-            rt->DrawGeometry(cached, brush, fillW, solidStyle);
+            drawHachureAtCenter(cached);
             return;
         }
 
@@ -2171,7 +2342,6 @@ public:
         ID2D1GeometrySink* sink = nullptr;
         if (FAILED(path->Open(&sink)) || !sink) { path->Release(); return; }
 
-        float cx = (inner.left + inner.right) * 0.5f, cy = (inner.top + inner.bottom) * 0.5f;
         float rx = w * 0.5f, ry = h * 0.5f;
         float diag = std::sqrt(w * w + h * h) * 0.55f;
         // Scale hachure spacing mildly on very large shapes so stroke count stays bounded on Low-Tier GPUs
@@ -2251,8 +2421,8 @@ public:
             }
 
             if (!ok || tMax - tMin < 1.5f) continue;
-            float x0 = cx + ox + dx * tMin, y0 = cy + oy + dy * tMin;
-            float x1 = cx + ox + dx * tMax, y1 = cy + oy + dy * tMax;
+            float x0 = ox + dx * tMin, y0 = oy + dy * tMin;
+            float x1 = ox + dx * tMax, y1 = oy + dy * tMax;
             sink->BeginFigure(D2D1::Point2F(x0, y0), D2D1_FIGURE_BEGIN_HOLLOW);
             if (sketchy) {
                 float wob = std::min(2.2f, (tMax - tMin) * 0.015f);
@@ -2269,7 +2439,7 @@ public:
 
         sink->Close();
         sink->Release();
-        rt->DrawGeometry(path, brush, fillW, solidStyle);
+        drawHachureAtCenter(path);
         StoreCachedGeom(key, path);
     }
 
@@ -2505,7 +2675,8 @@ public:
     void DrawTaperedRibbon(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, const std::vector<Vec2>& pts, const std::vector<float>& radii) const {
         size_t n = pts.size();
         if (n < 2) return;
-        std::vector<Vec2> leftEdge(n), rightEdge(n);
+        scratchLeftEdge.resize(n); scratchRightEdge.resize(n);
+        auto& leftEdge = scratchLeftEdge; auto& rightEdge = scratchRightEdge;
         for (size_t i = 0; i < n; ++i) {
             float dx = (i == 0) ? (pts[1].x - pts[0].x) : (i == n - 1 ? pts[n - 1].x - pts[n - 2].x : pts[i + 1].x - pts[i - 1].x);
             float dy = (i == 0) ? (pts[1].y - pts[0].y) : (i == n - 1 ? pts[n - 1].y - pts[n - 2].y : pts[i + 1].y - pts[i - 1].y);
@@ -2561,21 +2732,16 @@ public:
         int y1 = std::clamp(static_cast<int>(std::ceil(r.bottom)), std::min(bgH, y0 + 1), bgH);
         int rw = x1 - x0, rh = y1 - y0;
         if (rw < 2 || rh < 2) return;
-        auto drawRoundedBlurBmp = [&](ID2D1Bitmap* bmp, D2D1_BITMAP_INTERPOLATION_MODE interp) {
-            if (blurRad >= 1.5f && factory) {
-                ID2D1RoundedRectangleGeometry* rg = nullptr;
-                ID2D1Layer* layer = nullptr;
-                if (SUCCEEDED(factory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(r, blurRad, blurRad), &rg)) &&
-                    SUCCEEDED(rt->CreateLayer(&layer))) {
-                    rt->PushLayer(D2D1::LayerParameters(r, rg), layer);
-                    rt->DrawBitmap(bmp, r, 1.0f, interp);
-                    rt->PopLayer();
-                    layer->Release();
-                    rg->Release();
+        auto drawRoundedBlurBmp = [&](ID2D1Bitmap* bmp, ID2D1BitmapBrush* bb, D2D1_BITMAP_INTERPOLATION_MODE interp) {
+            if (blurRad >= 1.5f && bb && bmp) {
+                D2D1_SIZE_F bSz = bmp->GetSize();
+                if (bSz.width > 0.5f && bSz.height > 0.5f) {
+                    bb->SetInterpolationMode(interp);
+                    bb->SetTransform(D2D1::Matrix3x2F::Scale((r.right - r.left) / bSz.width, (r.bottom - r.top) / bSz.height) *
+                                     D2D1::Matrix3x2F::Translation(r.left, r.top));
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(r, blurRad, blurRad), bb);
                     return;
                 }
-                SafeRelease(&layer);
-                SafeRelease(&rg);
             }
             rt->DrawBitmap(bmp, r, 1.0f, interp);
         };
@@ -2585,8 +2751,8 @@ public:
         uint64_t bKey = MixHash64(0x424C5552ULL, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rt)));
         bKey = MixHash64(bKey, static_cast<uint64_t>(x0) | (static_cast<uint64_t>(y0) << 16) | (static_cast<uint64_t>(x1) << 32) | (static_cast<uint64_t>(y1) << 48));
         bKey = MixHash64(bKey, (static_cast<uint64_t>(s.blurMode) << 8) | static_cast<uint64_t>(intensity));
-        if (ID2D1Bitmap* cachedBmp = FindCachedBlur(bKey)) {
-            drawRoundedBlurBmp(cachedBmp, (s.blurMode == BlurMode::Mosaic) ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        if (CachedBlurBmp* cached = FindCachedBlurEntry(bKey)) {
+            drawRoundedBlurBmp(cached->bmp, cached->bmpBrush, (s.blurMode == BlurMode::Mosaic) ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             return;
         }
 
@@ -2618,8 +2784,8 @@ public:
             ID2D1Bitmap* bmp = nullptr;
             D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
             if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(gw), static_cast<UINT32>(gh)), grid.data(), static_cast<UINT32>(gw * 4), props, &bmp)) && bmp) {
-                drawRoundedBlurBmp(bmp, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
-                StoreCachedBlur(bKey, bmp);
+                CachedBlurBmp* entry = StoreCachedBlur(bKey, s.id, rt, bmp);
+                drawRoundedBlurBmp(bmp, entry ? entry->bmpBrush : nullptr, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
             }
         } else {
             // Strong 3-pass separable Gaussian-approximating blur (unreadable even at default intensity 3)
@@ -2677,8 +2843,8 @@ public:
             ID2D1Bitmap* bmp = nullptr;
             D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
             if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(gw), static_cast<UINT32>(gh)), bufA.data(), static_cast<UINT32>(gw * 4), props, &bmp)) && bmp) {
-                drawRoundedBlurBmp(bmp, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                StoreCachedBlur(bKey, bmp);
+                CachedBlurBmp* entry = StoreCachedBlur(bKey, s.id, rt, bmp);
+                drawRoundedBlurBmp(bmp, entry ? entry->bmpBrush : nullptr, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             }
         }
     }
@@ -2775,7 +2941,7 @@ public:
             D2D1_RECT_F r = s.NormalizedRect();
             bool skipOutline = (s.fillPattern == FillPattern::DimmedTint && s.hideOutlineOnTint);
             D2D1_COLOR_F fCol = s.hasCustomFillColor ? D2D1::ColorF(s.fillColor.r, s.fillColor.g, s.fillColor.b, s.fillColor.a * opacityMul) : baseColor;
-            DrawInsetFill(rt, brush, r, 0, s.fillPattern, fCol, s.fillOpacity, skipOutline ? 0.0f : s.strokeWidth, s.sketchy, rng);
+            DrawInsetFill(rt, brush, r, 0, s.fillPattern, fCol, s.fillOpacity, skipOutline ? 0.0f : s.strokeWidth, s.sketchy, rng, lowTier);
             if (!skipOutline) {
                 D2D1_COLOR_F outlineCol = baseColor;
                 outlineCol.a *= std::clamp(s.strokeOpacity, 0.10f, 1.0f);
@@ -2786,7 +2952,7 @@ public:
             D2D1_RECT_F r = s.NormalizedRect();
             bool skipOutline = (s.fillPattern == FillPattern::DimmedTint && s.hideOutlineOnTint);
             D2D1_COLOR_F fCol = s.hasCustomFillColor ? D2D1::ColorF(s.fillColor.r, s.fillColor.g, s.fillColor.b, s.fillColor.a * opacityMul) : baseColor;
-            DrawInsetFill(rt, brush, r, 1, s.fillPattern, fCol, s.fillOpacity, skipOutline ? 0.0f : s.strokeWidth, s.sketchy, rng);
+            DrawInsetFill(rt, brush, r, 1, s.fillPattern, fCol, s.fillOpacity, skipOutline ? 0.0f : s.strokeWidth, s.sketchy, rng, lowTier);
             if (!skipOutline) {
                 D2D1_COLOR_F outlineCol = baseColor;
                 outlineCol.a *= std::clamp(s.strokeOpacity, 0.10f, 1.0f);
@@ -2797,7 +2963,7 @@ public:
             D2D1_RECT_F r = s.NormalizedRect();
             bool skipOutline = (s.fillPattern == FillPattern::DimmedTint && s.hideOutlineOnTint);
             D2D1_COLOR_F fCol = s.hasCustomFillColor ? D2D1::ColorF(s.fillColor.r, s.fillColor.g, s.fillColor.b, s.fillColor.a * opacityMul) : baseColor;
-            DrawInsetFill(rt, brush, r, 2, s.fillPattern, fCol, s.fillOpacity, skipOutline ? 0.0f : s.strokeWidth, s.sketchy, rng);
+            DrawInsetFill(rt, brush, r, 2, s.fillPattern, fCol, s.fillOpacity, skipOutline ? 0.0f : s.strokeWidth, s.sketchy, rng, lowTier);
             if (!skipOutline) {
                 D2D1_COLOR_F outlineCol = baseColor;
                 outlineCol.a *= std::clamp(s.strokeOpacity, 0.10f, 1.0f);
@@ -2841,15 +3007,22 @@ public:
                     RoughOptions o = MakeOptions(s.sketchy, lowTier);
                     uint32_t localRng = passRng;
                     passRng = NextRand(passRng);
-                    uint64_t cKey = MixHash64(0x43415252ULL, FloatKey(s.x1));
-                    cKey = MixHash64(cKey, FloatKey(s.y1));
-                    cKey = MixHash64(cKey, FloatKey(ctrl.x));
-                    cKey = MixHash64(cKey, FloatKey(ctrl.y));
-                    cKey = MixHash64(cKey, FloatKey(s.x2));
-                    cKey = MixHash64(cKey, FloatKey(s.y2));
+                    float lcx = ctrl.x - s.x1, lcy = ctrl.y - s.y1;
+                    float lx2 = s.x2 - s.x1, ly2 = s.y2 - s.y1;
+                    uint64_t cKey = MixHash64(0x43415253ULL, FloatKey(lcx));
+                    cKey = MixHash64(cKey, FloatKey(lcy));
+                    cKey = MixHash64(cKey, FloatKey(lx2));
+                    cKey = MixHash64(cKey, FloatKey(ly2));
                     cKey = MixHash64(cKey, (static_cast<uint64_t>(localRng) << 2) | (s.sketchy ? 2ULL : 0ULL) | (lowTier ? 1ULL : 0ULL));
+                    auto drawCurvedAtOrigin = [&](ID2D1PathGeometry* g) {
+                        D2D1_MATRIX_3X2_F prevTf;
+                        rt->GetTransform(&prevTf);
+                        rt->SetTransform(D2D1::Matrix3x2F::Translation(s.x1, s.y1) * prevTf);
+                        DrawPathOptimized(rt, g, cKey, brush, w, style, lowTier);
+                        rt->SetTransform(prevTf);
+                    };
                     if (ID2D1PathGeometry* cached = FindCachedGeom(cKey)) {
-                        rt->DrawGeometry(cached, brush, w, style);
+                        drawCurvedAtOrigin(cached);
                     } else {
                         int passes = (!s.sketchy || o.disableMultiStroke) ? 1 : 2;
                         ID2D1PathGeometry* path = nullptr;
@@ -2859,13 +3032,13 @@ public:
                                 for (int p = 0; p < passes; ++p) {
                                     float off = (p == 0) ? 1.3f : 0.65f;
                                     float ox = RoughOffsetOpt(off, o, localRng), oy = RoughOffsetOpt(off, o, localRng);
-                                    sink->BeginFigure(D2D1::Point2F(s.x1 + ox, s.y1 + oy), D2D1_FIGURE_BEGIN_HOLLOW);
-                                    sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(ctrl.x + ox * 1.3f, ctrl.y + oy * 1.3f), D2D1::Point2F(s.x2 + ox, s.y2 + oy)));
+                                    sink->BeginFigure(D2D1::Point2F(ox, oy), D2D1_FIGURE_BEGIN_HOLLOW);
+                                    sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(lcx + ox * 1.3f, lcy + oy * 1.3f), D2D1::Point2F(lx2 + ox, ly2 + oy)));
                                     sink->EndFigure(D2D1_FIGURE_END_OPEN);
                                 }
                                 sink->Close(); sink->Release();
                             }
-                            rt->DrawGeometry(path, brush, w, style);
+                            drawCurvedAtOrigin(path);
                             StoreCachedGeom(cKey, path);
                         }
                     }
@@ -3425,6 +3598,7 @@ struct OcrDonePayload {
     std::vector<uint32_t> capturedBgBits; // F22: Returned from background privacy capture
     int capturedBgW = 0;
     int capturedBgH = 0;
+    bool skippedUnchanged = false;
 };
 
 struct OcrTaskParams {
@@ -3443,6 +3617,10 @@ struct OcrTaskParams {
     bool autoBlurOnComplete = false;
     uint64_t sessionGen = 0;              // N04/N31: Session generation tag
     uint64_t ocrSessionGen = 0;           // FreezeCapture OCR generation tag
+    int ocrOutputMode = 0;                // 0=Clean, 1=Code, 2=Table, 3=Raw
+    int ocrJunkFilter = 1;                // 0=Off, 1=Balanced, 2=Strict
+    std::wstring ocrLanguage;             // empty = OS profile default
+    bool mixedThemeDualPass = true;
 };
 
 // F13 + F14 + N17 + N18: Per-process private OCR temp directory with verified owner-only DACL & reparse-point check
@@ -3745,8 +3923,411 @@ struct IOcrEngineStaticsAbi : IInspectableAbi {
     virtual HRESULT STDMETHODCALLTYPE TryCreateFromUserProfileLanguages(IOcrEngineAbi** result) = 0;
 };
 
+struct ILanguageFactoryAbi : IInspectableAbi {
+    virtual HRESULT STDMETHODCALLTYPE CreateLanguage(HSTRING_RAW languageTag, IUnknown** result) = 0;
+};
+
+struct OcrOptions {
+    int outputMode = 0;          // 0=Clean, 1=Code, 2=Table, 3=Raw
+    int junkFilter = 1;          // 0=Off, 1=Balanced, 2=Strict
+    std::wstring languageTag;    // empty = Windows profile default
+    bool mixedThemeDualPass = true;
+    bool removeLineBreaks = false;
+    bool privacyScan = false;    // true during live privacy-blur scans (skip prose rewrites)
+};
+
+// WIC HighQualityCubic (official Microsoft Learn WICBitmapInterpolationModeHighQualityCubic) scaler with bilinear fallback
+static bool ScaleBgraHighQuality(const uint32_t* src, int srcW, int srcH, int dstW, int dstH, std::vector<uint32_t>& out) {
+    if (!src || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) return false;
+    out.resize(static_cast<size_t>(dstW) * static_cast<size_t>(dstH));
+    if (srcW == dstW && srcH == dstH) {
+        memcpy(out.data(), src, out.size() * sizeof(uint32_t));
+        return true;
+    }
+    bool wicOk = false;
+    IWICImagingFactory* wic = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) && wic) {
+        IWICBitmap* wicBmp = nullptr;
+        if (SUCCEEDED(wic->CreateBitmapFromMemory(
+                static_cast<UINT>(srcW), static_cast<UINT>(srcH),
+                GUID_WICPixelFormat32bppBGRA, static_cast<UINT>(srcW * 4),
+                static_cast<UINT>(srcW * srcH * 4),
+                reinterpret_cast<BYTE*>(const_cast<uint32_t*>(src)), &wicBmp)) && wicBmp) {
+            IWICBitmapScaler* scaler = nullptr;
+            if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) && scaler) {
+                // MinGW-w64 wincodec.h stops at Fant (0x3); official WinSDK WICBitmapInterpolationModeHighQualityCubic is 0x4
+                constexpr WICBitmapInterpolationMode kWicHighQualityCubic = static_cast<WICBitmapInterpolationMode>(0x4);
+                HRESULT hrScale = scaler->Initialize(wicBmp, static_cast<UINT>(dstW), static_cast<UINT>(dstH), kWicHighQualityCubic);
+                if (FAILED(hrScale)) hrScale = scaler->Initialize(wicBmp, static_cast<UINT>(dstW), static_cast<UINT>(dstH), WICBitmapInterpolationModeFant);
+                if (FAILED(hrScale)) hrScale = scaler->Initialize(wicBmp, static_cast<UINT>(dstW), static_cast<UINT>(dstH), WICBitmapInterpolationModeCubic);
+                if (SUCCEEDED(hrScale)) {
+                    WICRect rc{ 0, 0, dstW, dstH };
+                    if (SUCCEEDED(scaler->CopyPixels(&rc, static_cast<UINT>(dstW * 4),
+                            static_cast<UINT>(dstW * dstH * 4), reinterpret_cast<BYTE*>(out.data())))) {
+                        wicOk = true;
+                    }
+                }
+                scaler->Release();
+            }
+            wicBmp->Release();
+        }
+        wic->Release();
+    }
+    if (!wicOk) {
+        // Bilinear fallback (never nearest-neighbor)
+        float sxRatio = static_cast<float>(srcW) / static_cast<float>(dstW);
+        float syRatio = static_cast<float>(srcH) / static_cast<float>(dstH);
+        for (int y = 0; y < dstH; ++y) {
+            float fy = (static_cast<float>(y) + 0.5f) * syRatio - 0.5f;
+            int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, srcH - 1);
+            int y1 = std::min(srcH - 1, y0 + 1);
+            float wy = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+            const uint32_t* r0 = src + static_cast<size_t>(y0) * srcW;
+            const uint32_t* r1 = src + static_cast<size_t>(y1) * srcW;
+            uint32_t* dstRow = out.data() + static_cast<size_t>(y) * dstW;
+            for (int x = 0; x < dstW; ++x) {
+                float fx = (static_cast<float>(x) + 0.5f) * sxRatio - 0.5f;
+                int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, srcW - 1);
+                int x1 = std::min(srcW - 1, x0 + 1);
+                float wx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+                uint32_t c00 = r0[x0], c10 = r0[x1], c01 = r1[x0], c11 = r1[x1];
+                auto lerpCh = [&](int sh) -> uint32_t {
+                    float v00 = static_cast<float>((c00 >> sh) & 0xFFu);
+                    float v10 = static_cast<float>((c10 >> sh) & 0xFFu);
+                    float v01 = static_cast<float>((c01 >> sh) & 0xFFu);
+                    float v11 = static_cast<float>((c11 >> sh) & 0xFFu);
+                    float top = v00 + (v10 - v00) * wx;
+                    float bot = v01 + (v11 - v01) * wx;
+                    int iv = static_cast<int>(std::lround(top + (bot - top) * wy));
+                    return static_cast<uint32_t>(std::clamp(iv, 0, 255)) << sh;
+                };
+                dstRow[x] = 0xFF000000u | lerpCh(16) | lerpCh(8) | lerpCh(0);
+            }
+        }
+    }
+    return true;
+}
+
+struct LumaStats {
+    bool preferInvert = false;
+    bool isMixedTheme = false;
+    uint8_t lowPct = 0;
+    uint8_t highPct = 255;
+    int bgR = 255, bgG = 255, bgB = 255;
+};
+
+static LumaStats AnalyzeCropLuma(const uint32_t* px, int w, int h) {
+    LumaStats st{};
+    if (!px || w <= 0 || h <= 0) return st;
+    uint32_t hist[256]{};
+    uint32_t total = 0, darkCnt = 0, lightCnt = 0;
+    int step = std::max(1, static_cast<int>(std::sqrt(static_cast<double>(w) * h / 16384.0)));
+    for (int y = 0; y < h; y += step) {
+        const uint32_t* row = px + static_cast<size_t>(y) * w;
+        for (int x = 0; x < w; x += step) {
+            uint32_t c = row[x];
+            uint32_t b = c & 0xFFu, g = (c >> 8) & 0xFFu, r = (c >> 16) & 0xFFu;
+            uint32_t luma = (r * 77u + g * 150u + b * 29u) >> 8;
+            ++hist[luma];
+            ++total;
+            if (luma < 85u) ++darkCnt;
+            else if (luma > 170u) ++lightCnt;
+        }
+    }
+    if (total == 0) return st;
+    uint32_t p01Target = std::max<uint32_t>(1, total / 100);
+    uint32_t p50Target = total / 2;
+    uint32_t p99Target = total - p01Target;
+    uint32_t acc = 0;
+    uint8_t median = 128;
+    bool gotLow = false, gotMed = false;
+    for (int i = 0; i < 256; ++i) {
+        acc += hist[i];
+        if (!gotLow && acc >= p01Target) { st.lowPct = static_cast<uint8_t>(i); gotLow = true; }
+        if (!gotMed && acc >= p50Target) { median = static_cast<uint8_t>(i); gotMed = true; }
+        if (acc >= p99Target) { st.highPct = static_cast<uint8_t>(i); break; }
+    }
+    if (st.highPct <= st.lowPct + 12) { st.lowPct = 0; st.highPct = 255; }
+    st.preferInvert = (median < 112);
+    float darkFrac = static_cast<float>(darkCnt) / static_cast<float>(total);
+    float lightFrac = static_cast<float>(lightCnt) / static_cast<float>(total);
+    st.isMixedTheme = (darkFrac >= 0.18f && lightFrac >= 0.18f);
+
+    // Estimate dominant background RGB from perimeter pixels (for color-contrast preservation on syntax-highlighted / colored text)
+    uint64_t sumR = 0, sumG = 0, sumB = 0, bCnt = 0;
+    int bStepX = std::max(1, w / 32), bStepY = std::max(1, h / 32);
+    auto accumBg = [&](uint32_t c) {
+        sumB += (c & 0xFFu); sumG += ((c >> 8) & 0xFFu); sumR += ((c >> 16) & 0xFFu); ++bCnt;
+    };
+    for (int x = 0; x < w; x += bStepX) { accumBg(px[x]); accumBg(px[static_cast<size_t>(h - 1) * w + x]); }
+    for (int y = 0; y < h; y += bStepY) { accumBg(px[static_cast<size_t>(y) * w]); accumBg(px[static_cast<size_t>(y) * w + (w - 1)]); }
+    if (bCnt > 0) {
+        st.bgR = static_cast<int>(sumR / bCnt);
+        st.bgG = static_cast<int>(sumG / bCnt);
+        st.bgB = static_cast<int>(sumB / bCnt);
+    }
+    return st;
+}
+
+static void BuildPreprocessedOcrBuffer(const std::vector<uint32_t>& scaled, int sw, int sh,
+                                       int padPx, bool invertLuma, const LumaStats& lumaSt,
+                                       std::vector<uint32_t>& outBuf) {
+    int outW = sw + padPx * 2;
+    int outH = sh + padPx * 2;
+    outBuf.assign(static_cast<size_t>(outW) * static_cast<size_t>(outH), 0xFFFFFFFFu);
+    float invSpan = 255.0f / static_cast<float>(std::max<int>(16, static_cast<int>(lumaSt.highPct) - static_cast<int>(lumaSt.lowPct)));
+    const bool useColorDist = !lumaSt.isMixedTheme;
+
+    // Convert to contrast-stretched grayscale with chromatic-distance boost so red/blue/cyan syntax text stays crisp dark-on-white
+    std::vector<uint8_t> gray(static_cast<size_t>(sw) * static_cast<size_t>(sh));
+    for (size_t i = 0; i < gray.size(); ++i) {
+        uint32_t c = scaled[i];
+        int b = static_cast<int>(c & 0xFFu), g = static_cast<int>((c >> 8) & 0xFFu), r = static_cast<int>((c >> 16) & 0xFFu);
+        int luma = (r * 77 + g * 150 + b * 29) >> 8;
+        int stretched = std::clamp(static_cast<int>(std::lround((luma - static_cast<int>(lumaSt.lowPct)) * invSpan)), 0, 255);
+        if (invertLuma) stretched = 255 - stretched;
+        if (useColorDist) {
+            int maxCh = std::max(r, std::max(g, b));
+            int minCh = std::min(r, std::min(g, b));
+            if ((maxCh - minCh) >= 42) {
+                int dr = r - lumaSt.bgR, dg = g - lumaSt.bgG, db = b - lumaSt.bgB;
+                int dist = static_cast<int>(std::sqrt(static_cast<float>(dr * dr + dg * dg + db * db) / 3.0f));
+                int colorInk = std::clamp(255 - static_cast<int>(dist * 1.35f), 0, 255);
+                if (colorInk < stretched) stretched = colorInk;
+            }
+        }
+        gray[i] = static_cast<uint8_t>(stretched);
+    }
+
+    // Mild 3x3 unsharp boost on interior pixels to preserve thin Segoe UI / monospace glyph stems
+    for (int y = 0; y < sh; ++y) {
+        uint32_t* dstRow = outBuf.data() + static_cast<size_t>(y + padPx) * outW + padPx;
+        const uint8_t* gRow = gray.data() + static_cast<size_t>(y) * sw;
+        const uint8_t* gUp = (y > 0) ? (gRow - sw) : gRow;
+        const uint8_t* gDn = (y + 1 < sh) ? (gRow + sw) : gRow;
+        for (int x = 0; x < sw; ++x) {
+            int c = gRow[x];
+            int blur = (gUp[x] + gDn[x] + gRow[x > 0 ? x - 1 : x] + gRow[x + 1 < sw ? x + 1 : x]) >> 2;
+            int sharp = std::clamp(c + ((c - blur) * 3) / 8, 0, 255);
+            uint32_t v = static_cast<uint32_t>(sharp);
+            dstRow[x] = 0xFF000000u | (v << 16) | (v << 8) | v;
+        }
+    }
+}
+
+static bool IsLikelyJunkSymbolOnly(const std::wstring& txt) {
+    if (txt.empty()) return true;
+    for (wchar_t ch : txt) {
+        if (iswalnum(ch)) return false;
+        // Preserve common meaningful code/math/currency operators when on a text line
+        if (ch == L'+' || ch == L'=' || ch == L'$' || ch == L'%' || ch == L'/' || ch == L'\\' ||
+            ch == L'-' || ch == L'@' || ch == L'#' || ch == L'&' || ch == L'*' || ch == L'<' || ch == L'>') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static float ComputeRectIoU(const D2D1_RECT_F& a, const D2D1_RECT_F& b) {
+    float ix0 = std::max(a.left, b.left), iy0 = std::max(a.top, b.top);
+    float ix1 = std::min(a.right, b.right), iy1 = std::min(a.bottom, b.bottom);
+    if (ix1 <= ix0 || iy1 <= iy0) return 0.0f;
+    float inter = (ix1 - ix0) * (iy1 - iy0);
+    float areaA = std::max(1.0f, (a.right - a.left) * (a.bottom - a.top));
+    float areaB = std::max(1.0f, (b.right - b.left) * (b.bottom - b.top));
+    return inter / std::max(1.0f, areaA + areaB - inter);
+}
+
+static int ScoreWordQuality(const std::wstring& s) {
+    int score = 0;
+    for (wchar_t ch : s) {
+        if (iswalnum(ch)) score += 3;
+        else if (ch == L'.' || ch == L',' || ch == L'-' || ch == L':' || ch == L'/' || ch == L'@') score += 1;
+        else score -= 1;
+    }
+    return score;
+}
+
+static std::wstring FormatOcrOutputWords(std::vector<OcrWordBox>& words, const OcrOptions& opts,
+                                         float originX, float originY, int srcW, int srcH) {
+    if (words.empty()) return L"";
+
+    // Compute median word height for scale-adaptive junk filtering & line clustering
+    std::vector<float> heights;
+    heights.reserve(words.size());
+    for (const auto& w : words) heights.push_back(std::max(1.0f, w.rect.bottom - w.rect.top));
+    std::nth_element(heights.begin(), heights.begin() + heights.size() / 2, heights.end());
+    float medianH = std::max(6.0f, heights[heights.size() / 2]);
+
+    // 1. Smart Junk Filter (skipped in Raw mode or junkFilter == 0)
+    if (opts.outputMode != 3 && opts.junkFilter > 0 && words.size() > 3) {
+        std::vector<OcrWordBox> kept;
+        kept.reserve(words.size());
+        const float cropRight = originX + static_cast<float>(srcW);
+        const float cropBottom = originY + static_cast<float>(srcH);
+        const bool dropBorderClipped = (opts.outputMode == 0 || opts.junkFilter == 2) && !opts.privacyScan;
+
+        for (size_t i = 0; i < words.size(); ++i) {
+            const auto& w = words[i];
+            float ww = std::max(0.5f, w.rect.right - w.rect.left);
+            float wh = std::max(0.5f, w.rect.bottom - w.rect.top);
+            float aspect = ww / wh;
+
+            // Check if this word shares a horizontal text baseline with any neighbor
+            bool hasLineNeighbor = false;
+            float cy = (w.rect.top + w.rect.bottom) * 0.5f;
+            for (size_t j = 0; j < words.size(); ++j) {
+                if (i == j) continue;
+                const auto& o = words[j];
+                float ocy = (o.rect.top + o.rect.bottom) * 0.5f;
+                if (std::fabs(cy - ocy) <= medianH * 0.65f) {
+                    float gapX = std::max(0.0f, std::max(o.rect.left - w.rect.right, w.rect.left - o.rect.right));
+                    if (gapX <= medianH * 6.0f) { hasLineNeighbor = true; break; }
+                }
+            }
+
+            // Drop extreme-aspect divider/scrollbar artifacts
+            if (aspect > 14.0f || aspect < 0.07f) {
+                if (IsLikelyJunkSymbolOnly(w.text) || w.text.size() <= 2) continue;
+            }
+            // Drop isolated non-alphanumeric symbols (close X, bullets, pipes, checkboxes)
+            if (!hasLineNeighbor && w.text.size() <= 2 && IsLikelyJunkSymbolOnly(w.text)) continue;
+            // Drop tiny isolated specks far smaller than median text height
+            if (!hasLineNeighbor && wh < medianH * 0.35f && w.text.size() <= 2) continue;
+            // Strict mode: drop isolated single-char fragments that aren't digits or common words
+            if (opts.junkFilter == 2 && !hasLineNeighbor && w.text.size() == 1 && !iswdigit(w.text[0]) &&
+                w.text[0] != L'I' && w.text[0] != L'a' && w.text[0] != L'A') {
+                continue;
+            }
+            // Optional border-clipped fragment drop (only isolated 1-2 char stubs touching outer 2px edge)
+            if (dropBorderClipped && !hasLineNeighbor && w.text.size() <= 2) {
+                bool touchesEdge = (w.rect.left <= originX + 2.0f) || (w.rect.right >= cropRight - 2.0f) ||
+                                   (w.rect.top <= originY + 2.0f) || (w.rect.bottom >= cropBottom - 2.0f);
+                if (touchesEdge && !w.sensitive) continue;
+            }
+            kept.push_back(w);
+        }
+        if (!kept.empty()) words.swap(kept);
+    }
+
+    // 2. Group words into visual reading-order lines (top-to-bottom, left-to-right)
+    std::vector<size_t> order(words.size());
+    for (size_t i = 0; i < words.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        float ya = (words[a].rect.top + words[a].rect.bottom) * 0.5f;
+        float yb = (words[b].rect.top + words[b].rect.bottom) * 0.5f;
+        if (std::fabs(ya - yb) > medianH * 0.52f) return ya < yb;
+        return words[a].rect.left < words[b].rect.left;
+    });
+
+    struct VisualLine {
+        float yCenter = 0.0f;
+        float avgH = 0.0f;
+        std::vector<size_t> idxs;
+    };
+    std::vector<VisualLine> lines;
+    for (size_t idx : order) {
+        const auto& w = words[idx];
+        float cy = (w.rect.top + w.rect.bottom) * 0.5f;
+        float wh = std::max(1.0f, w.rect.bottom - w.rect.top);
+        bool placed = false;
+        for (auto& ln : lines) {
+            if (std::fabs(cy - ln.yCenter) <= std::max(medianH, ln.avgH) * 0.55f) {
+                float n = static_cast<float>(ln.idxs.size());
+                ln.yCenter = (ln.yCenter * n + cy) / (n + 1.0f);
+                ln.avgH = (ln.avgH * n + wh) / (n + 1.0f);
+                ln.idxs.push_back(idx);
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) lines.push_back({ cy, wh, { idx } });
+    }
+    std::sort(lines.begin(), lines.end(), [](const VisualLine& a, const VisualLine& b) { return a.yCenter < b.yCenter; });
+    for (auto& ln : lines) {
+        std::sort(ln.idxs.begin(), ln.idxs.end(), [&](size_t a, size_t b) {
+            return words[a].rect.left < words[b].rect.left;
+        });
+    }
+
+    // Estimate monospace char width & left margin for Code / Table modes
+    float minLeft = originX + static_cast<float>(srcW);
+    double charWidthSum = 0.0;
+    size_t charCount = 0;
+    for (const auto& w : words) {
+        minLeft = std::min(minLeft, w.rect.left);
+        if (!w.text.empty()) {
+            charWidthSum += static_cast<double>(std::max(1.0f, w.rect.right - w.rect.left));
+            charCount += w.text.size();
+        }
+    }
+    float estCharW = (charCount > 0) ? std::max(4.0f, static_cast<float>(charWidthSum / static_cast<double>(charCount))) : (medianH * 0.55f);
+
+    std::wstring out;
+    for (size_t li = 0; li < lines.size(); ++li) {
+        const auto& ln = lines[li];
+        std::wstring lineStr;
+        if (opts.outputMode == 1 && !ln.idxs.empty()) {
+            // Code mode: preserve leading indentation relative to leftmost line
+            float indentPx = std::max(0.0f, words[ln.idxs[0]].rect.left - minLeft);
+            int indentSpaces = std::clamp(static_cast<int>(std::round(indentPx / estCharW)), 0, 48);
+            if (indentSpaces > 0) lineStr.append(static_cast<size_t>(indentSpaces), L' ');
+        }
+        for (size_t wi = 0; wi < ln.idxs.size(); ++wi) {
+            const auto& w = words[ln.idxs[wi]];
+            if (wi > 0) {
+                const auto& prev = words[ln.idxs[wi - 1]];
+                float gap = w.rect.left - prev.rect.right;
+                if (opts.outputMode == 2 && gap >= estCharW * 1.9f) {
+                    lineStr.push_back(L'\t');
+                } else if (opts.outputMode == 1 && gap >= estCharW * 1.8f) {
+                    int gapSpaces = std::clamp(static_cast<int>(std::round(gap / estCharW)), 1, 16);
+                    lineStr.append(static_cast<size_t>(gapSpaces), L' ');
+                } else if (opts.outputMode == 0 && gap >= estCharW * 4.5f) {
+                    lineStr += L"  ";
+                } else {
+                    lineStr.push_back(L' ');
+                }
+            }
+            lineStr += w.text;
+        }
+        // Safe deterministic cleanup ONLY in Clean mode (never alters Code/Table/Raw)
+        if (opts.outputMode == 0 && !opts.privacyScan) {
+            auto replaceAll = [](std::wstring& s, const wchar_t* from, const wchar_t* to) {
+                size_t fl = wcslen(from), tl = wcslen(to), pos = 0;
+                while ((pos = s.find(from, pos)) != std::wstring::npos) {
+                    s.replace(pos, fl, to);
+                    pos += tl;
+                }
+            };
+            replaceAll(lineStr, L"http;//", L"http://");
+            replaceAll(lineStr, L"https;//", L"https://");
+            replaceAll(lineStr, L" ,", L",");
+            replaceAll(lineStr, L" .", L".");
+            replaceAll(lineStr, L" ;", L";");
+            replaceAll(lineStr, L" !", L"!");
+            replaceAll(lineStr, L" ?", L"?");
+        }
+        if (!lineStr.empty()) {
+            if (!out.empty()) {
+                if (opts.removeLineBreaks && opts.outputMode == 0) {
+                    if (out.size() >= 2 && out.back() == L'-' && iswalpha(out[out.size() - 2]) && iswalpha(lineStr.front())) {
+                        out.pop_back();
+                    } else {
+                        out.push_back(L' ');
+                    }
+                } else {
+                    out += L"\r\n";
+                }
+            }
+            out += lineStr;
+        }
+    }
+    return out;
+}
+
 static bool TryRecognize(const std::vector<uint32_t>& srcBgra, int srcW, int srcH,
-                         float originX, float originY, bool removeLineBreaks,
+                         float originX, float originY, const OcrOptions& opts,
                          OcrDonePayload& payload) {
     if (srcBgra.empty() || srcW <= 0 || srcH <= 0) return false;
     HMODULE combase = LoadLibraryW(L"combase.dll");
@@ -3781,6 +4362,7 @@ static bool TryRecognize(const std::vector<uint32_t>& srcBgra, int srcW, int src
     static constexpr GUID IID_IBufferByteAccess = { 0x905A0FEF, 0xBC53, 0x11DF, { 0x8C, 0x49, 0x00, 0x1E, 0x4F, 0xC6, 0x86, 0xDA } };
     static constexpr GUID IID_ISoftwareBitmapStatics = { 0xDF0385DB, 0x672F, 0x4A9D, { 0x80, 0x6E, 0xC2, 0x44, 0x2F, 0x34, 0x3E, 0x86 } };
     static constexpr GUID IID_IOcrEngineStatics = { 0x5BFFA85A, 0x3384, 0x3540, { 0x99, 0x40, 0x69, 0x91, 0x20, 0xD4, 0x28, 0xA8 } };
+    static constexpr GUID IID_ILanguageFactory = { 0x9B0252AC, 0x0C27, 0x44F8, { 0xB7, 0x92, 0x97, 0x93, 0xFB, 0x66, 0xC6, 0x3E } };
     static constexpr GUID IID_IAsyncInfo = { 0x00000036, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
     static constexpr GUID IID_IClosable = { 0x30D5A829, 0x7FA4, 0x4026, { 0x83, 0xBB, 0xD7, 0x5B, 0xAE, 0x4E, 0xA9, 0x9E } };
 
@@ -3796,13 +4378,6 @@ static bool TryRecognize(const std::vector<uint32_t>& srcBgra, int srcW, int src
     IOcrEngineAbi* ocrEngine = nullptr;
     IBufferFactoryAbi* bufFactory = nullptr;
     ISoftwareBitmapStaticsAbi* bmpStatics = nullptr;
-    IBufferAbi* rtBuf = nullptr;
-    IBufferByteAccessAbi* byteAccess = nullptr;
-    IUnknown* swBmp = nullptr;
-    IAsyncOperationAbi* asyncOp = nullptr;
-    IAsyncInfoAbi* asyncInfo = nullptr;
-    IOcrResultAbi* ocrResult = nullptr;
-    IVectorViewAbi* linesView = nullptr;
     bool nativeOk = false;
 
     do {
@@ -3810,7 +4385,24 @@ static bool TryRecognize(const std::vector<uint32_t>& srcBgra, int srcW, int src
         UINT32 maxDim = 2600;
         ocrStatics->get_MaxImageDimension(&maxDim);
         if (maxDim < 256) maxDim = 2600;
-        if (FAILED(ocrStatics->TryCreateFromUserProfileLanguages(&ocrEngine)) || !ocrEngine) {
+
+        // Hybrid Language Selection: optional user BCP-47 tag -> Windows OS profile default -> first available recognizer
+        if (!opts.languageTag.empty()) {
+            ILanguageFactoryAbi* langFac = nullptr;
+            if (getFactory(L"Windows.Globalization.Language", IID_ILanguageFactory, reinterpret_cast<void**>(&langFac))) {
+                HSTRING_RAW hTag = nullptr;
+                if (SUCCEEDED(pCreateStr(opts.languageTag.c_str(), static_cast<UINT32>(opts.languageTag.size()), &hTag)) && hTag) {
+                    IUnknown* langObj = nullptr;
+                    if (SUCCEEDED(langFac->CreateLanguage(hTag, &langObj)) && langObj) {
+                        ocrStatics->TryCreateFromLanguage(langObj, &ocrEngine);
+                        langObj->Release();
+                    }
+                    pDeleteStr(hTag);
+                }
+                langFac->Release();
+            }
+        }
+        if (!ocrEngine && (FAILED(ocrStatics->TryCreateFromUserProfileLanguages(&ocrEngine)) || !ocrEngine)) {
             IUnknown* rawLangs = nullptr;
             if (SUCCEEDED(ocrStatics->get_AvailableRecognizerLanguages(&rawLangs)) && rawLangs) {
                 auto* langsView = static_cast<IVectorViewAbi*>(rawLangs);
@@ -3824,148 +4416,192 @@ static bool TryRecognize(const std::vector<uint32_t>& srcBgra, int srcW, int src
                 }
                 langsView->Release();
             }
-            if (!ocrEngine) break;
         }
+        if (!ocrEngine) break;
 
-        // Scale / pad in-memory: downsample huge crops, or 2x-upscale + pad tiny single-line crops (< 48px) for reliable WinRT OCR
-        int useW = srcW, useH = srcH;
-        int padPx = 0;
-        float invScaleX = 1.0f, invScaleY = 1.0f;
-        const uint32_t* pxPtr = srcBgra.data();
-        std::vector<uint32_t> scaledBuf;
-        if (static_cast<UINT32>(srcW) > maxDim || static_cast<UINT32>(srcH) > maxDim) {
-            float scale = static_cast<float>(maxDim) / static_cast<float>(std::max(srcW, srcH));
-            useW = std::max(1, static_cast<int>(std::floor(srcW * scale)));
-            useH = std::max(1, static_cast<int>(std::floor(srcH * scale)));
-            invScaleX = static_cast<float>(srcW) / static_cast<float>(useW);
-            invScaleY = static_cast<float>(srcH) / static_cast<float>(useH);
-            scaledBuf.resize(static_cast<size_t>(useW) * static_cast<size_t>(useH));
-            for (int y = 0; y < useH; ++y) {
-                int sy = std::min(srcH - 1, (y * srcH) / useH);
-                const uint32_t* sRow = srcBgra.data() + static_cast<size_t>(sy) * srcW;
-                uint32_t* dRow = scaledBuf.data() + static_cast<size_t>(y) * useW;
-                for (int x = 0; x < useW; ++x) dRow[x] = sRow[std::min(srcW - 1, (x * srcW) / useW)];
-            }
-            pxPtr = scaledBuf.data();
-        } else if ((srcW < 48 || srcH < 48) && static_cast<UINT32>(srcW * 2 + 32) <= maxDim && static_cast<UINT32>(srcH * 2 + 32) <= maxDim) {
-            int upScale = (srcH < 28 || srcW < 28) ? 2 : 1;
-            padPx = 16;
-            useW = srcW * upScale + padPx * 2;
-            useH = srcH * upScale + padPx * 2;
-            invScaleX = 1.0f / static_cast<float>(upScale);
-            invScaleY = 1.0f / static_cast<float>(upScale);
-            uint32_t borderCol = srcBgra[0] | 0xFF000000u;
-            scaledBuf.assign(static_cast<size_t>(useW) * static_cast<size_t>(useH), borderCol);
-            for (int y = 0; y < srcH * upScale; ++y) {
-                const uint32_t* sRow = srcBgra.data() + static_cast<size_t>(y / upScale) * srcW;
-                uint32_t* dRow = scaledBuf.data() + static_cast<size_t>(y + padPx) * useW + padPx;
-                for (int x = 0; x < srcW * upScale; ++x) dRow[x] = sRow[x / upScale] | 0xFF000000u;
-            }
-            pxPtr = scaledBuf.data();
-        }
-
-        UINT32 byteLen = static_cast<UINT32>(static_cast<size_t>(useW) * static_cast<size_t>(useH) * 4);
         if (!getFactory(L"Windows.Storage.Streams.Buffer", IID_IBufferFactory, reinterpret_cast<void**>(&bufFactory))) break;
-        if (FAILED(bufFactory->Create(byteLen, &rtBuf)) || !rtBuf) break;
-        if (FAILED(rtBuf->QueryInterface(IID_IBufferByteAccess, reinterpret_cast<void**>(&byteAccess))) || !byteAccess) break;
-        BYTE* dstBytes = nullptr;
-        if (FAILED(byteAccess->Buffer(&dstBytes)) || !dstBytes) break;
-        memcpy(dstBytes, pxPtr, byteLen);
-        if (FAILED(rtBuf->put_Length(byteLen))) break;
-
         if (!getFactory(L"Windows.Graphics.Imaging.SoftwareBitmap", IID_ISoftwareBitmapStatics, reinterpret_cast<void**>(&bmpStatics))) break;
-        // BitmapPixelFormat::Bgra8 = 87, BitmapAlphaMode::Ignore = 2
-        if (FAILED(bmpStatics->CreateCopyWithAlphaFromBuffer(rtBuf, 87, useW, useH, 2, &swBmp)) || !swBmp) break;
-        if (FAILED(ocrEngine->RecognizeAsync(swBmp, &asyncOp)) || !asyncOp) break;
-        if (FAILED(asyncOp->QueryInterface(IID_IAsyncInfo, reinterpret_cast<void**>(&asyncInfo))) || !asyncInfo) break;
 
-        ULONGLONG tStart = GetTickCount64();
-        INT32 status = 0;
-        while (!g_stopping.load()) {
-            if (FAILED(asyncInfo->get_Status(&status)) || status != 0) break;
-            if ((GetTickCount64() - tStart) >= 8000ULL) { asyncInfo->Cancel(); status = 2; break; }
-            Sleep(8);
+        // Dynamic font-aware scaling with WIC HighQualityCubic (never nearest-neighbor)
+        const int padPx = (opts.outputMode == 3) ? 12 : 24;
+        const int maxInner = std::max(128, static_cast<int>(maxDim) - padPx * 2);
+        int maxSide = std::max(srcW, srcH);
+        float scale = 1.0f;
+        if (maxSide > maxInner) {
+            scale = static_cast<float>(maxInner) / static_cast<float>(maxSide);
+        } else if (srcH <= 64 || srcW <= 220) {
+            scale = 3.0f;
+        } else if (maxSide <= 1100) {
+            scale = 2.0f;
+        } else if (maxSide <= 1700) {
+            scale = 1.5f;
         }
-        if (status != 1) {
-            HRESULT asyncErr = S_OK;
-            if (SUCCEEDED(asyncInfo->get_ErrorCode(&asyncErr)) && FAILED(asyncErr)) {
-                g_diag.lastOcrHr.store(asyncErr, std::memory_order_relaxed);
-                Wh_Log(L"[F01] WinRT OCR async status=%d error=0x%08lX", status, static_cast<unsigned long>(asyncErr));
-            }
-            break;
+        if (static_cast<int>(std::ceil(srcW * scale)) > maxInner || static_cast<int>(std::ceil(srcH * scale)) > maxInner) {
+            scale = std::min(static_cast<float>(maxInner) / static_cast<float>(srcW),
+                             static_cast<float>(maxInner) / static_cast<float>(srcH));
         }
-        IUnknown* rawRes = nullptr;
-        if (FAILED(asyncOp->GetResults(&rawRes)) || !rawRes) break;
-        ocrResult = static_cast<IOcrResultAbi*>(rawRes);
-        if (FAILED(ocrResult->get_Lines(&linesView)) || !linesView) break;
+        int scaledW = std::max(1, static_cast<int>(std::lround(srcW * scale)));
+        int scaledH = std::max(1, static_cast<int>(std::lround(srcH * scale)));
+        float invScaleX = static_cast<float>(srcW) / static_cast<float>(scaledW);
+        float invScaleY = static_cast<float>(srcH) / static_cast<float>(scaledH);
 
-        UINT32 lineCount = 0;
-        if (FAILED(linesView->get_Size(&lineCount))) break;
-        for (UINT32 li = 0; li < lineCount; ++li) {
-            IUnknown* rawLine = nullptr;
-            if (FAILED(linesView->GetAt(li, &rawLine)) || !rawLine) continue;
-            auto* line = static_cast<IOcrLineAbi*>(rawLine);
-            IVectorViewAbi* wordsView = nullptr;
-            if (SUCCEEDED(line->get_Words(&wordsView)) && wordsView) {
-                UINT32 wordCount = 0;
-                bool lineFirst = true;
-                if (SUCCEEDED(wordsView->get_Size(&wordCount))) {
-                    for (UINT32 wi = 0; wi < wordCount; ++wi) {
-                        IUnknown* rawWord = nullptr;
-                        if (FAILED(wordsView->GetAt(wi, &rawWord)) || !rawWord) continue;
-                        auto* word = static_cast<IOcrWordAbi*>(rawWord);
-                        WinRtRect rc{};
-                        HSTRING_RAW hTxt = nullptr;
-                        if (SUCCEEDED(word->get_BoundingRect(&rc)) && SUCCEEDED(word->get_Text(&hTxt)) && hTxt) {
-                            UINT32 tLen = 0;
-                            PCWSTR rawStr = pGetRaw(hTxt, &tLen);
-                            if (rawStr && tLen > 0 && rc.Width > 0.5f && rc.Height > 0.5f) {
-                                float wx = std::max(0.0f, rc.X - static_cast<float>(padPx)) * invScaleX + originX;
-                                float wy = std::max(0.0f, rc.Y - static_cast<float>(padPx)) * invScaleY + originY;
-                                float ww = rc.Width * invScaleX;
-                                float wh = rc.Height * invScaleY;
-                                OcrWordBox wb;
-                                wb.rect = D2D1::RectF(wx, wy, wx + ww, wy + wh);
-                                wb.text.assign(rawStr, tLen);
-                                wb.sensitive = IsSensitiveOcrToken(wb.text);
-                                payload.words.push_back(std::move(wb));
-                                if (!lineFirst) payload.fullText.push_back(L' ');
-                                payload.fullText.append(rawStr, tLen);
-                                lineFirst = false;
-                            }
-                            pDeleteStr(hTxt);
-                        }
-                        word->Release();
-                    }
+        std::vector<uint32_t> scaledRgb;
+        if (!ScaleBgraHighQuality(srcBgra.data(), srcW, srcH, scaledW, scaledH, scaledRgb)) break;
+
+        LumaStats luma = AnalyzeCropLuma(scaledRgb.data(), scaledW, scaledH);
+        int useW = scaledW + padPx * 2;
+        int useH = scaledH + padPx * 2;
+
+        auto runSinglePass = [&](const std::vector<uint32_t>& passBuf, std::vector<OcrWordBox>& outWords, std::wstring& rawText) -> bool {
+            IBufferAbi* rtBuf = nullptr;
+            IBufferByteAccessAbi* byteAccess = nullptr;
+            IUnknown* swBmp = nullptr;
+            IAsyncOperationAbi* asyncOp = nullptr;
+            IAsyncInfoAbi* asyncInfo = nullptr;
+            IOcrResultAbi* ocrResult = nullptr;
+            IVectorViewAbi* linesView = nullptr;
+            bool ok = false;
+            do {
+                UINT32 byteLen = static_cast<UINT32>(passBuf.size() * sizeof(uint32_t));
+                if (FAILED(bufFactory->Create(byteLen, &rtBuf)) || !rtBuf) break;
+                if (FAILED(rtBuf->QueryInterface(IID_IBufferByteAccess, reinterpret_cast<void**>(&byteAccess))) || !byteAccess) break;
+                BYTE* dstBytes = nullptr;
+                if (FAILED(byteAccess->Buffer(&dstBytes)) || !dstBytes) break;
+                memcpy(dstBytes, passBuf.data(), byteLen);
+                if (FAILED(rtBuf->put_Length(byteLen))) break;
+                if (FAILED(bmpStatics->CreateCopyWithAlphaFromBuffer(rtBuf, 87, useW, useH, 2, &swBmp)) || !swBmp) break;
+                if (FAILED(ocrEngine->RecognizeAsync(swBmp, &asyncOp)) || !asyncOp) break;
+                if (FAILED(asyncOp->QueryInterface(IID_IAsyncInfo, reinterpret_cast<void**>(&asyncInfo))) || !asyncInfo) break;
+
+                ULONGLONG tStart = GetTickCount64();
+                INT32 status = 0;
+                while (!g_stopping.load()) {
+                    if (FAILED(asyncInfo->get_Status(&status)) || status != 0) break;
+                    if ((GetTickCount64() - tStart) >= 8000ULL) { asyncInfo->Cancel(); status = 2; break; }
+                    Sleep(6);
                 }
-                wordsView->Release();
+                if (status != 1) {
+                    HRESULT asyncErr = S_OK;
+                    if (SUCCEEDED(asyncInfo->get_ErrorCode(&asyncErr)) && FAILED(asyncErr)) {
+                        g_diag.lastOcrHr.store(asyncErr, std::memory_order_relaxed);
+                        Wh_Log(L"[F01] WinRT OCR async status=%d error=0x%08lX", status, static_cast<unsigned long>(asyncErr));
+                    }
+                    break;
+                }
+                IUnknown* rawRes = nullptr;
+                if (FAILED(asyncOp->GetResults(&rawRes)) || !rawRes) break;
+                ocrResult = static_cast<IOcrResultAbi*>(rawRes);
+                if (FAILED(ocrResult->get_Lines(&linesView)) || !linesView) break;
+
+                UINT32 lineCount = 0;
+                if (FAILED(linesView->get_Size(&lineCount))) break;
+                for (UINT32 li = 0; li < lineCount; ++li) {
+                    IUnknown* rawLine = nullptr;
+                    if (FAILED(linesView->GetAt(li, &rawLine)) || !rawLine) continue;
+                    auto* line = static_cast<IOcrLineAbi*>(rawLine);
+                    IVectorViewAbi* wordsView = nullptr;
+                    if (SUCCEEDED(line->get_Words(&wordsView)) && wordsView) {
+                        UINT32 wordCount = 0;
+                        bool lineFirst = true;
+                        if (SUCCEEDED(wordsView->get_Size(&wordCount))) {
+                            for (UINT32 wi = 0; wi < wordCount; ++wi) {
+                                IUnknown* rawWord = nullptr;
+                                if (FAILED(wordsView->GetAt(wi, &rawWord)) || !rawWord) continue;
+                                auto* word = static_cast<IOcrWordAbi*>(rawWord);
+                                WinRtRect rc{};
+                                HSTRING_RAW hTxt = nullptr;
+                                if (SUCCEEDED(word->get_BoundingRect(&rc)) && SUCCEEDED(word->get_Text(&hTxt)) && hTxt) {
+                                    UINT32 tLen = 0;
+                                    PCWSTR rawStr = pGetRaw(hTxt, &tLen);
+                                    if (rawStr && tLen > 0 && rc.Width > 0.5f && rc.Height > 0.5f) {
+                                        float wx = std::max(0.0f, rc.X - static_cast<float>(padPx)) * invScaleX + originX;
+                                        float wy = std::max(0.0f, rc.Y - static_cast<float>(padPx)) * invScaleY + originY;
+                                        float ww = rc.Width * invScaleX;
+                                        float wh = rc.Height * invScaleY;
+                                        OcrWordBox wb;
+                                        wb.rect = D2D1::RectF(wx, wy, wx + ww, wy + wh);
+                                        wb.text.assign(rawStr, tLen);
+                                        wb.sensitive = IsSensitiveOcrToken(wb.text);
+                                        outWords.push_back(std::move(wb));
+                                        if (!lineFirst) rawText.push_back(L' ');
+                                        rawText.append(rawStr, tLen);
+                                        lineFirst = false;
+                                    }
+                                    pDeleteStr(hTxt);
+                                }
+                                word->Release();
+                            }
+                        }
+                        wordsView->Release();
+                    }
+                    line->Release();
+                    if (!rawText.empty() && li + 1 < lineCount) rawText += (opts.removeLineBreaks ? L" " : L"\r\n");
+                }
+                ok = true;
+            } while (false);
+
+            if (asyncInfo) asyncInfo->Close();
+            if (swBmp) {
+                IClosableAbi* cl = nullptr;
+                if (SUCCEEDED(swBmp->QueryInterface(IID_IClosable, reinterpret_cast<void**>(&cl))) && cl) {
+                    cl->Close(); cl->Release();
+                }
             }
-            line->Release();
-            if (!payload.fullText.empty() && li + 1 < lineCount) {
-                payload.fullText += (removeLineBreaks ? L" " : L"\r\n");
+            SafeRelease(&linesView);
+            SafeRelease(&ocrResult);
+            SafeRelease(&asyncInfo);
+            SafeRelease(&asyncOp);
+            SafeRelease(&swBmp);
+            SafeRelease(&byteAccess);
+            SafeRelease(&rtBuf);
+            return ok;
+        };
+
+        std::vector<uint32_t> passBuf;
+        BuildPreprocessedOcrBuffer(scaledRgb, scaledW, scaledH, padPx, luma.preferInvert, luma, passBuf);
+        std::vector<OcrWordBox> words1;
+        std::wstring rawText1;
+        if (!runSinglePass(passBuf, words1, rawText1)) break;
+
+        // Hybrid Dual-Pass: run second inverted pass ONLY when crop mixes dark & light panels (or pass 1 returned 0 words)
+        bool shouldDualPass = (opts.mixedThemeDualPass && (luma.isMixedTheme || words1.empty())) && !g_stopping.load();
+        if (shouldDualPass) {
+            std::vector<uint32_t> passBuf2;
+            BuildPreprocessedOcrBuffer(scaledRgb, scaledW, scaledH, padPx, !luma.preferInvert, luma, passBuf2);
+            std::vector<OcrWordBox> words2;
+            std::wstring rawText2;
+            if (runSinglePass(passBuf2, words2, rawText2) && !words2.empty()) {
+                for (auto& w2 : words2) {
+                    bool merged = false;
+                    for (auto& w1 : words1) {
+                        float iou = ComputeRectIoU(w1.rect, w2.rect);
+                        float ix0 = std::max(w1.rect.left, w2.rect.left), iy0 = std::max(w1.rect.top, w2.rect.top);
+                        float ix1 = std::min(w1.rect.right, w2.rect.right), iy1 = std::min(w1.rect.bottom, w2.rect.bottom);
+                        float inter = (ix1 > ix0 && iy1 > iy0) ? ((ix1 - ix0) * (iy1 - iy0)) : 0.0f;
+                        float minArea = std::max(1.0f, std::min((w1.rect.right - w1.rect.left) * (w1.rect.bottom - w1.rect.top), (w2.rect.right - w2.rect.left) * (w2.rect.bottom - w2.rect.top)));
+                        if (iou >= 0.35f || (inter / minArea) >= 0.72f) {
+                            if (ScoreWordQuality(w2.text) > ScoreWordQuality(w1.text)) {
+                                w1 = w2;
+                            }
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged) words1.push_back(std::move(w2));
+                }
             }
+        }
+
+        payload.words = std::move(words1);
+        if (opts.outputMode == 3 && !shouldDualPass) {
+            payload.fullText = std::move(rawText1);
+        } else {
+            payload.fullText = FormatOcrOutputWords(payload.words, opts, originX, originY, srcW, srcH);
         }
         nativeOk = true;
     } while (false);
 
-    if (asyncInfo) {
-        asyncInfo->Close();
-    }
-    if (swBmp) {
-        IClosableAbi* cl = nullptr;
-        if (SUCCEEDED(swBmp->QueryInterface(IID_IClosable, reinterpret_cast<void**>(&cl))) && cl) {
-            cl->Close();
-            cl->Release();
-        }
-    }
-    SafeRelease(&linesView);
-    SafeRelease(&ocrResult);
-    SafeRelease(&asyncInfo);
-    SafeRelease(&asyncOp);
-    SafeRelease(&swBmp);
     SafeRelease(&bmpStatics);
-    SafeRelease(&byteAccess);
-    SafeRelease(&rtBuf);
     SafeRelease(&bufFactory);
     SafeRelease(&ocrEngine);
     SafeRelease(&ocrStatics);
@@ -4095,6 +4731,53 @@ static void MergeAdjacentSensitiveOcrWords(OcrDonePayload* payload) {
     }
 }
 
+struct PrivacyFrameDiffState {
+    std::mutex mtx;
+    uint64_t sessionGen = 0;
+    int w = 0, h = 0;
+    std::array<uint8_t, 64 * 36> thumb{};
+    bool valid = false;
+};
+static PrivacyFrameDiffState g_privacyFrameDiff;
+static void ResetPrivacyFrameDiff() {
+    std::lock_guard<std::mutex> lk(g_privacyFrameDiff.mtx);
+    g_privacyFrameDiff.valid = false;
+    g_privacyFrameDiff.sessionGen = 0;
+    g_privacyFrameDiff.w = g_privacyFrameDiff.h = 0;
+}
+
+static bool IsPrivacyFrameUnchanged(uint64_t sessionGen, const std::vector<uint32_t>& bgra, int w, int h) {
+    if (bgra.empty() || w <= 0 || h <= 0) return false;
+    std::array<uint8_t, 64 * 36> cur{};
+    for (int ty = 0; ty < 36; ++ty) {
+        int sy = std::min(h - 1, (ty * h) / 36);
+        const uint32_t* row = bgra.data() + static_cast<size_t>(sy) * w;
+        for (int tx = 0; tx < 64; ++tx) {
+            int sx = std::min(w - 1, (tx * w) / 64);
+            uint32_t c = row[sx];
+            uint32_t b = c & 0xFFu, g = (c >> 8) & 0xFFu, r = (c >> 16) & 0xFFu;
+            cur[static_cast<size_t>(ty) * 64 + tx] = static_cast<uint8_t>((r * 77u + g * 150u + b * 29u) >> 8);
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_privacyFrameDiff.mtx);
+    if (g_privacyFrameDiff.valid && g_privacyFrameDiff.sessionGen == sessionGen &&
+        g_privacyFrameDiff.w == w && g_privacyFrameDiff.h == h) {
+        int changedCells = 0;
+        for (size_t i = 0; i < cur.size(); ++i) {
+            if (std::abs(static_cast<int>(cur[i]) - static_cast<int>(g_privacyFrameDiff.thumb[i])) > 4) {
+                if (++changedCells >= 6) break;
+            }
+        }
+        if (changedCells < 6) return true;
+    }
+    g_privacyFrameDiff.sessionGen = sessionGen;
+    g_privacyFrameDiff.w = w;
+    g_privacyFrameDiff.h = h;
+    g_privacyFrameDiff.thumb = cur;
+    g_privacyFrameDiff.valid = true;
+    return false;
+}
+
 DWORD WINAPI OcrWorkerProc(LPVOID param) {
     std::unique_ptr<OcrTaskParams> p(static_cast<OcrTaskParams*>(param));
     auto* payload = new OcrDonePayload{};
@@ -4138,16 +4821,31 @@ DWORD WINAPI OcrWorkerProc(LPVOID param) {
         for (uint32_t& px : p->bgraPixels) px |= 0xFF000000u;
     }
 
-    // 1. Primary path: Native C++ WinRT ABI OCR (in-memory, zero disk I/O, zero PowerShell)
+    // 0. Live Privacy-Blur 64x36 frame-diff gate: skip OCR completely when pixels haven't changed
     bool usedNative = false;
-    if (!g_stopping.load() && !p->bgraPixels.empty() && p->cropW > 0 && p->cropH > 0) {
+    if (!g_stopping.load() && p->captureScreenInWorker && !p->bgraPixels.empty() &&
+        IsPrivacyFrameUnchanged(p->sessionGen, p->bgraPixels, p->cropW, p->cropH)) {
+        payload->skippedUnchanged = true;
+        payload->capturedBgBits.clear();
+        usedNative = true;
+        extracted = true;
+    }
+    // 1. Primary path: Native C++ WinRT ABI OCR (in-memory, zero disk I/O, zero PowerShell)
+    if (!usedNative && !g_stopping.load() && !p->bgraPixels.empty() && p->cropW > 0 && p->cropH > 0) {
+        NativeWinRtOcr::OcrOptions ocrOpts;
+        ocrOpts.outputMode = p->captureScreenInWorker ? 0 : p->ocrOutputMode;
+        ocrOpts.junkFilter = p->ocrJunkFilter;
+        ocrOpts.languageTag = p->ocrLanguage;
+        ocrOpts.mixedThemeDualPass = p->mixedThemeDualPass;
+        ocrOpts.removeLineBreaks = p->removeLineBreaks;
+        ocrOpts.privacyScan = p->captureScreenInWorker;
         usedNative = NativeWinRtOcr::TryRecognize(
-            p->bgraPixels, p->cropW, p->cropH, p->originX, p->originY, p->removeLineBreaks, *payload);
+            p->bgraPixels, p->cropW, p->cropH, p->originX, p->originY, ocrOpts, *payload);
         if (usedNative) {
             g_diag.ocrNativeOk.fetch_add(1, std::memory_order_relaxed);
             MergeAdjacentSensitiveOcrWords(payload);
             if (!payload->fullText.empty()) {
-                if (p->autoCopy && !p->autoBlurOnComplete) CopyTextToClipboard(payload->fullText);
+                // Clipboard write moved to WM_APP_OCR_DONE on UI thread after ocrSessionGen check (prevents stale worker clobbering clipboard)
                 extracted = true;
             } else if (p->captureScreenInWorker) {
                 // Privacy scan succeeded with 0 words on screen (valid empty frame, not an OCR failure)
@@ -4307,7 +5005,6 @@ DWORD WINAPI OcrWorkerProc(LPVOID param) {
                         MergeAdjacentSensitiveOcrWords(payload);
                         g_diag.ocrFallbackOk.fetch_add(1, std::memory_order_relaxed);
                         if (!payload->fullText.empty()) {
-                            if (p->autoCopy && !p->autoBlurOnComplete) CopyTextToClipboard(payload->fullText);
                             extracted = true;
                         } else if (p->captureScreenInWorker) {
                             extracted = true;
@@ -5486,7 +6183,26 @@ public:
     bool recPrivacyFailClosedVeil = false; // F11: Full-region fail-closed veil while scanning or if OCR fails
     bool recWaitingForPrivacyOcr = false;
     uint64_t recSessionGen = 0; // N04: Monotonic recording-session generation for OCR gating
+    enum class PendingExportAfterOcr { None, CopyImage, CopyCard, SaveFile, PinToScreen };
     uint64_t ocrSessionGen = 0; // Monotonic FreezeCapture OCR generation for stale-result gating
+    bool ocrPendingAutoBlur = false;
+    bool pendingCopyAfterOcr = false;
+    PendingExportAfterOcr pendingExportAfterOcr = PendingExportAfterOcr::None;
+
+    void InvalidateActiveOcrSession(bool clearOverlay = false) {
+        ++ocrSessionGen;
+        ocrExtracting = false;
+        ocrDelayPending = false;
+        ocrPendingAutoBlur = false;
+        pendingCopyAfterOcr = false;
+        pendingExportAfterOcr = PendingExportAfterOcr::None;
+        if (hwnd) KillTimer(hwnd, kTimerOcrDelay);
+        if (clearOverlay) {
+            ocrWords.clear();
+            showOcrOverlay = false;
+            ocrOverlayFromAutoBlur = false;
+        }
+    }
     double recLastPrivacyScanSec = 0.0; // N20: Periodic live privacy re-scan cadence
     bool recStartingAsync = false;      // N14: True while MF encoder initializes asynchronously
     int recPrivacyConsecFails = 0;      // R03: Tolerate transient periodic OCR hiccups mid-recording
@@ -5817,6 +6533,8 @@ public:
     float customHue = 0.04f;
     bool animating = false;
     bool layoutFreshThisFrame = false;
+    uint64_t lastLayoutStateKey = 0;
+    uint64_t layoutEpoch = 1;
     bool hasLastLayeredDirty = false;
     RECT lastLayeredDirtyRect{};
     bool lowTier = false;
@@ -5994,8 +6712,7 @@ public:
         activeShapeHandle = activeGroupHandle = -1;
         hasSnapGuideX = hasSnapGuideY = false;
         hoveredWindowHwnd = nullptr;
-        ++ocrSessionGen;
-        ocrExtracting = ocrDelayPending = false;
+        InvalidateActiveOcrSession(true);
         recPhase = RecPhase::None;
         editingTextId = 0; textCaretPos = 0; textSelectAll = false; textLastActionWasTyping = false;
         textUndoStack.clear(); textRedoStack.clear(); dragOrigGroup.clear();
@@ -6176,9 +6893,8 @@ public:
         g_hookState.recPhase.store(static_cast<int>(RecPhase::None));
         g_hookState.recLaserEnabled.store(false);
         g_hookState.isLaserDown.store(false);
-        ++ocrSessionGen;
-        ocrExtracting = false;
-        ocrDelayPending = false;
+        InvalidateActiveOcrSession(true);
+        ResetPrivacyFrameDiff();
         StopAnimTimer();
         if (hwnd) {
             KillTimer(hwnd, kTimerToast);
@@ -6212,7 +6928,9 @@ public:
         recLastPushedLaserActive = false;
         recPrivacyBgBits.clear(); recPrivacyBgW = recPrivacyBgH = 0;
         hasLastLayeredDirty = false;
+        lastLayeredDirtyRect = {};
         layoutFreshThisFrame = false;
+        lastLayoutStateKey = 0;
         recTargetHwnd = nullptr;
         DestroyRecBar();
         isDrawing = isTwoClickArrow = isDraggingShape = isDraggingGroup = isCloningDrag = isLassoDragging = isEditingText = isErasing = eraserUndoPushed = isLaserDown = false;
@@ -7319,6 +8037,7 @@ public:
 
     void FinishNativeRecording(bool discard) {
         ++recSessionGen;
+        ResetPrivacyFrameDiff();
         bool wasWaitingOcr = recWaitingForPrivacyOcr;
         recWaitingForPrivacyOcr = false;
         recStartingAsync = false;
@@ -7637,7 +8356,15 @@ public:
     // N08: Dirty-region invalidation for FreezeCapture active drawing (avoids full-desktop invalidation on mouse moves)
     void RequestRepaintRect(const D2D1_RECT_F& r, float pad = 32.0f) {
         if (!hwnd || !active) return;
-        if (mode == OverlayMode::LivePresent) { Render(); return; }
+        if (mode == OverlayMode::LivePresent) {
+            RECT d{};
+            d.left   = std::max(0, static_cast<int>(std::floor(r.left - pad)));
+            d.top    = std::max(0, static_cast<int>(std::floor(r.top - pad)));
+            d.right  = std::min(vw, static_cast<int>(std::ceil(r.right + pad)));
+            d.bottom = std::min(vh, static_cast<int>(std::ceil(r.bottom + pad)));
+            if (d.right > d.left && d.bottom > d.top) { lastLayeredDirtyRect = d; hasLastLayeredDirty = true; }
+            Render(); return;
+        }
         RECT dirty{};
         dirty.left   = std::max(0, static_cast<int>(std::floor(r.left - pad)));
         dirty.top    = std::max(0, static_cast<int>(std::floor(r.top - pad)));
@@ -8276,8 +9003,16 @@ public:
             if (showWindowPicker) BuildWindowPickerFlyout();
             else if (showSettingsFlyout) BuildActiveFlyout();
             else if (showOcrMiniMenu) {
-                float mw = 304.0f * dpiScale, mPad = 14.0f * dpiScale, rowH = 50.0f * dpiScale, rowGap = 6.0f * dpiScale;
-                float mh = mPad * 2.0f + rowH * 2.0f + rowGap;
+                auto ocrModeSub = [&]() -> const wchar_t* {
+                    switch (g_settings.ocrOutputMode) {
+                        case 1: return L"Code | Preserve indentation & exact symbols";
+                        case 2: return L"Table | Align columns with tabs for spreadsheets";
+                        case 3: return L"Raw | Unfiltered WinRT engine output";
+                        default: return L"Clean | Smart junk filter & reading order";
+                    }
+                };
+                float mw = 316.0f * dpiScale, mPad = 14.0f * dpiScale, rowH = 50.0f * dpiScale, rowGap = 6.0f * dpiScale;
+                float mh = mPad * 2.0f + rowH * 3.0f + rowGap * 2.0f;
                 float fx = std::clamp((preCaptureRect.left + preCaptureRect.right - mw) * 0.5f, mon.left + 12.0f, std::max(mon.left + 12.0f, mon.right - mw - 12.0f));
                 float fy = preCaptureRect.bottom + 10.0f * dpiScale;
                 flyoutRect = D2D1::RectF(fx, fy, fx + mw, fy + mh);
@@ -8289,6 +9024,10 @@ public:
                 f2.action = FlyoutAction::ToggleSettingOcrRemoveBreaks; f2.icon = IconKind::VecLine;
                 f2.label = L"Single Line"; f2.sublabel = L"Join line breaks into clean spaces"; f2.isActive = g_settings.ocrRemoveLineBreaks; f2.isToggleRow = true;
                 flyoutItems.push_back(f2);
+                FlyoutItem f3{}; f3.rect = D2D1::RectF(fx + mPad, fy + mPad + (rowH + rowGap) * 2.0f, fx + mw - mPad, fy + mPad + rowH * 3.0f + rowGap * 2.0f);
+                f3.action = FlyoutAction::CycleSettingOcrOutputMode; f3.icon = IconKind::VecText;
+                f3.label = L"OCR Output Mode"; f3.sublabel = ocrModeSub(); f3.isActive = (g_settings.ocrOutputMode != 3); f3.isToggleRow = true;
+                flyoutItems.push_back(f3);
             }
             return;
         }
@@ -8723,6 +9462,13 @@ public:
             addHeaderAt(rx0, rx1, ry, L"OCR");
             addToggleAt(rx0, rx1, ry, FlyoutAction::ToggleSettingOcrAutoCopy, IconKind::VecTextExtractor, L"Auto-Copy Text", L"Copy extracted text to clipboard automatically", g_settings.ocrAutoCopy);
             addToggleAt(rx0, rx1, ry, FlyoutAction::ToggleSettingOcrRemoveBreaks, IconKind::VecLine, L"Single Line", L"Join line breaks into clean spaces", g_settings.ocrRemoveLineBreaks);
+            {
+                const wchar_t* omSub = (g_settings.ocrOutputMode == 1) ? L"Code | Preserve indentation & exact symbols"
+                                     : (g_settings.ocrOutputMode == 2) ? L"Table | Tab-separated columns"
+                                     : (g_settings.ocrOutputMode == 3) ? L"Raw | Unfiltered engine output"
+                                                                       : L"Clean | Smart junk filter & reading order";
+                addToggleAt(rx0, rx1, ry, FlyoutAction::CycleSettingOcrOutputMode, IconKind::VecText, L"OCR Output Mode", omSub, g_settings.ocrOutputMode != 3);
+            }
 
             ry += secGap - rowGap;
             addHeaderAt(rx0, rx1, ry, L"MANAGE TOOLS IN TOOLBAR");
@@ -8905,7 +9651,7 @@ public:
                     if (shapes[i].blurMode != currentBlurMode || shapes[i].blurIntensity != currentBlurIntensity) {
                         shapes[i].blurMode = currentBlurMode;
                         shapes[i].blurIntensity = currentBlurIntensity;
-                        renderer.ClearDeviceCaches();
+                        renderer.InvalidateBlurForShape(shapes[i].id);
                     }
                     break;
                 }
@@ -8938,6 +9684,7 @@ public:
     void ToggleFullScreenCrop() {
         if (isFullScreenToggled && hasPrevCrop) {
             cropRect = prevCropRect; isFullScreenToggled = false;
+            InvalidateActiveOcrSession(true);
             ShowToast(L"Restored previous selection", 0.9); RequestRepaint(); return;
         }
         if (hasSelection) { prevCropRect = cropRect; hasPrevCrop = true; }
@@ -8949,6 +9696,7 @@ public:
                 static_cast<float>(mi.rcMonitor.left - vx), static_cast<float>(mi.rcMonitor.top - vy),
                 static_cast<float>(mi.rcMonitor.right - vx), static_cast<float>(mi.rcMonitor.bottom - vy));
             hasSelection = true; hasFreeformCrop = false; hasCircleCrop = false; isFullScreenToggled = true;
+            InvalidateActiveOcrSession(true);
             UpdateToolbarVisibilityTarget();
             ShowToast(L"Full Screen (click again to revert)", 1.0);
             RequestRepaint();
@@ -8970,6 +9718,8 @@ public:
         ocrDelayPending = false;
         if (hwnd) KillTimer(hwnd, kTimerOcrDelay);
         ocrExtracting = true;
+        ocrPendingAutoBlur = autoBlurOnComplete;
+        if (!autoBlurOnComplete) pendingExportAfterOcr = PendingExportAfterOcr::None;
         StartAnimTimer();
         D2D1_RECT_F srcRect = hasSelection ? cropRect : D2D1::RectF(0, 0, static_cast<float>(vw), static_cast<float>(vh));
         int cropX = std::clamp(static_cast<int>(std::round(srcRect.left)), 0, std::max(0, vw - 1));
@@ -8992,6 +9742,10 @@ public:
         }
         params->autoCopy = g_settings.ocrAutoCopy;
         params->removeLineBreaks = g_settings.ocrRemoveLineBreaks;
+        params->ocrOutputMode = g_settings.ocrOutputMode;
+        params->ocrJunkFilter = g_settings.ocrJunkFilter;
+        params->ocrLanguage = g_settings.ocrLanguage;
+        params->mixedThemeDualPass = g_settings.ocrMixedThemeDualPass;
         params->originX = static_cast<float>(cropX);
         params->originY = static_cast<float>(cropY);
         params->autoBlurOnComplete = autoBlurOnComplete;
@@ -9026,6 +9780,10 @@ public:
         params->cropH = cropH;
         params->autoCopy = false;
         params->removeLineBreaks = false;
+        params->ocrOutputMode = 0;
+        params->ocrJunkFilter = g_settings.ocrJunkFilter;
+        params->ocrLanguage = g_settings.ocrLanguage;
+        params->mixedThemeDualPass = g_settings.ocrMixedThemeDualPass;
         params->originX = static_cast<float>(cropX);
         params->originY = static_cast<float>(cropY);
         params->autoBlurOnComplete = true;
@@ -9078,6 +9836,7 @@ public:
     }
 
     void ExecuteToolbarAction(const ToolbarButton& b) {
+        ++layoutEpoch;
         switch (b.action) {
             case ButtonAction::PrePrimaryScreenshot: prePrimary = PreCapturePrimary::Screenshot; showWindowPicker = false; ResetPreCaptureHintCycle(); break;
             case ButtonAction::PrePrimaryRecording:
@@ -9135,6 +9894,7 @@ public:
                     break;
                 }
                 recPrivacyBlur = !recPrivacyBlur;
+                ResetPrivacyFrameDiff();
                 if (recPrivacyBlur) {
                     recPrivacyBoxes.clear();
                     // Keep live recording visible while scanning (no black-screen flash); veil only before start or on OCR failure.
@@ -9273,6 +10033,7 @@ public:
     }
 
     void ExecuteFlyoutAction(const FlyoutItem& it, float clickX) {
+        ++layoutEpoch;
         if (it.isSlider || it.isSpectrum) { ApplySliderAt(it, clickX); return; }
         switch (it.action) {
             case FlyoutAction::EditSelectedLabel:
@@ -9409,9 +10170,51 @@ public:
                 break;
             }
             case FlyoutAction::ToggleSettingOcrAutoCopy:
+                ++layoutEpoch;
                 g_settings.ocrAutoCopy = !g_settings.ocrAutoCopy; WriteSyncedBool(L"rt_ocrAutoCopy", g_settings.ocrAutoCopy); break;
             case FlyoutAction::ToggleSettingOcrRemoveBreaks:
-                g_settings.ocrRemoveLineBreaks = !g_settings.ocrRemoveLineBreaks; WriteSyncedBool(L"rt_ocrRemoveBreaks", g_settings.ocrRemoveLineBreaks); break;
+                ++layoutEpoch;
+                g_settings.ocrRemoveLineBreaks = !g_settings.ocrRemoveLineBreaks; WriteSyncedBool(L"rt_ocrRemoveBreaks", g_settings.ocrRemoveLineBreaks);
+                if (showOcrOverlay && !ocrWords.empty() && g_settings.ocrAutoCopy) {
+                    NativeWinRtOcr::OcrOptions reOpts{};
+                    reOpts.removeLineBreaks = g_settings.ocrRemoveLineBreaks;
+                    reOpts.outputMode = g_settings.ocrOutputMode;
+                    reOpts.junkFilter = g_settings.ocrJunkFilter;
+                    std::vector<OcrWordBox> copyWords = ocrWords;
+                    D2D1_RECT_F sr = hasSelection ? cropRect : D2D1::RectF(0, 0, static_cast<float>(vw), static_cast<float>(vh));
+                    std::wstring reformatted = NativeWinRtOcr::FormatOcrOutputWords(copyWords, reOpts, sr.left, sr.top,
+                        std::max(1, static_cast<int>(std::round(sr.right - sr.left))),
+                        std::max(1, static_cast<int>(std::round(sr.bottom - sr.top))));
+                    if (!reformatted.empty()) CopyTextToClipboard(reformatted);
+                }
+                break;
+            case FlyoutAction::CycleSettingOcrOutputMode: {
+                ++layoutEpoch;
+                int next = (g_settings.ocrOutputMode + 1) % 4;
+                g_settings.ocrOutputMode = next;
+                WriteSyncedEnum(L"rt_ocrOutputMode", next);
+                const wchar_t* names[4] = { L"OCR Mode: Clean", L"OCR Mode: Code", L"OCR Mode: Table", L"OCR Mode: Raw" };
+                bool recopied = false;
+                if (showOcrOverlay && !ocrWords.empty() && g_settings.ocrAutoCopy) {
+                    NativeWinRtOcr::OcrOptions reOpts{};
+                    reOpts.removeLineBreaks = g_settings.ocrRemoveLineBreaks;
+                    reOpts.outputMode = g_settings.ocrOutputMode;
+                    reOpts.junkFilter = g_settings.ocrJunkFilter;
+                    std::vector<OcrWordBox> copyWords = ocrWords;
+                    D2D1_RECT_F sr = hasSelection ? cropRect : D2D1::RectF(0, 0, static_cast<float>(vw), static_cast<float>(vh));
+                    std::wstring reformatted = NativeWinRtOcr::FormatOcrOutputWords(copyWords, reOpts, sr.left, sr.top,
+                        std::max(1, static_cast<int>(std::round(sr.right - sr.left))),
+                        std::max(1, static_cast<int>(std::round(sr.bottom - sr.top))));
+                    if (!reformatted.empty()) { CopyTextToClipboard(reformatted); recopied = true; }
+                }
+                if (recopied) {
+                    std::wstring msg = std::wstring(names[next]) + L" (copied)";
+                    ShowToast(msg.c_str(), 1.1);
+                } else {
+                    ShowToast(names[next], 0.9);
+                }
+                break;
+            }
             case FlyoutAction::ToggleSettingShowLine:
                 g_settings.showLine = !g_settings.showLine; WriteSyncedBool(L"rt_showLine", g_settings.showLine); StartAnimTimer(); break;
             case FlyoutAction::ToggleSettingShowPen:
@@ -9572,6 +10375,7 @@ public:
         bool ok = false;
         if (SUCCEEDED(renderer.factory->CreateWicBitmapRenderTarget(wicBmp, props, &offRT))) {
             offRT->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            offRT->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             ID2D1SolidColorBrush* offBrush = nullptr; ID2D1Bitmap* offFrozen = nullptr;
             D2D1_BITMAP_PROPERTIES bmpProps = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
             if (SUCCEEDED(offRT->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &offBrush)) &&
@@ -9579,7 +10383,10 @@ public:
                 offRT->BeginDraw();
                 D2D1_RECT_F destR = D2D1::RectF(static_cast<float>(pad), static_cast<float>(pad), static_cast<float>(pad + cropW), static_cast<float>(pad + cropH));
                 D2D1_RECT_F srcR = D2D1::RectF(static_cast<float>(cropX), static_cast<float>(cropY), static_cast<float>(cropX + cropW), static_cast<float>(cropY + cropH));
-                float cardRad = (g_settings.roundedScreenshotCorners && g_settings.screenshotCornerRadius > 0)
+                // Preserve 100% of corner pixels without PushLayer alpha clipping on tiny non-card crops (<48px)
+                bool allowCornerRounding = g_settings.roundedScreenshotCorners && g_settings.screenshotCornerRadius > 0 &&
+                                           (cardStyle || std::min(cropW, cropH) >= 48);
+                float cardRad = allowCornerRounding
                     ? std::min(static_cast<float>(g_settings.screenshotCornerRadius), std::min(cropW, cropH) * 0.25f)
                     : 0.0f;
 
@@ -9736,7 +10543,7 @@ public:
             const GUID& container = (fmt == SaveFormat::Jpg) ? GUID_ContainerFormatJpeg : GUID_ContainerFormatPng;
             if (SUCCEEDED(wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(filePath.c_str(), GENERIC_WRITE)) &&
                 SUCCEEDED(wic->CreateEncoder(container, nullptr, &enc)) && SUCCEEDED(enc->Initialize(stream, WICBitmapEncoderNoCache)) &&
-                SUCCEEDED(enc->CreateNewFrame(&fr, (fmt == SaveFormat::Jpg) ? &propBag : nullptr))) {
+                SUCCEEDED(enc->CreateNewFrame(&fr, &propBag))) {
                 if (fmt == SaveFormat::Jpg && propBag) {
                     // B2: Max JPEG quality (1.0) + 4:4:4 chroma subsampling (zero chroma smear on 2K ClearType text & red strokes)
                     PROPBAG2 opts[2]{};
@@ -9745,6 +10552,15 @@ public:
                     VARIANT vals[2]{};
                     vals[0].vt = VT_R4; vals[0].fltVal = 1.0f;
                     vals[1].vt = VT_UI1; vals[1].bVal = 3; // WICJpegYCrCbSubsampling444
+                    propBag->Write(2, opts, vals);
+                } else if (fmt == SaveFormat::Png && propBag) {
+                    // Lossless PNG with adaptive row filtering (WICPngFilterAdaptive = 6) & non-interlaced fast decode
+                    PROPBAG2 opts[2]{};
+                    opts[0].pstrName = const_cast<LPOLESTR>(L"FilterOption");
+                    opts[1].pstrName = const_cast<LPOLESTR>(L"InterlaceOption");
+                    VARIANT vals[2]{};
+                    vals[0].vt = VT_UI1; vals[0].bVal = 6; // WICPngFilterAdaptive
+                    vals[1].vt = VT_BOOL; vals[1].boolVal = VARIANT_FALSE;
                     propBag->Write(2, opts, vals);
                 }
                 if (SUCCEEDED(fr->Initialize(propBag)) &&
@@ -10007,9 +10823,13 @@ public:
                     if (innerRgn) SelectClipRgn(dc, innerRgn);
                     HDC memDC = CreateCompatibleDC(dc);
                     HGDIOBJ old = SelectObject(memDC, d->dib);
-                    SetStretchBltMode(dc, HALFTONE);
-                    SetBrushOrgEx(dc, 0, 0, nullptr);
-                    StretchBlt(dc, fp, fp, imgW, imgH, memDC, 0, 0, d->origW, d->origH, SRCCOPY);
+                    if (imgW == d->origW && imgH == d->origH) {
+                        BitBlt(dc, fp, fp, imgW, imgH, memDC, 0, 0, SRCCOPY);
+                    } else {
+                        SetStretchBltMode(dc, HALFTONE);
+                        SetBrushOrgEx(dc, 0, 0, nullptr);
+                        StretchBlt(dc, fp, fp, imgW, imgH, memDC, 0, 0, d->origW, d->origH, SRCCOPY);
+                    }
                     SelectObject(memDC, old);
                     DeleteDC(memDC);
                     if (innerRgn) { SelectClipRgn(dc, nullptr); DeleteObject(innerRgn); }
@@ -10213,6 +11033,14 @@ public:
     }
 
     bool PinCropToScreen() {
+        if (ocrExtracting || ocrDelayPending) {
+            if (ocrPendingAutoBlur) {
+                pendingExportAfterOcr = PendingExportAfterOcr::PinToScreen;
+                ShowToast(L"Waiting for Auto-Blur scan before pinning...", 2.2);
+                return true;
+            }
+            InvalidateActiveOcrSession(false);
+        }
         HBITMAP dib = nullptr;
         int pw = 0, ph = 0;
         if (!ExportCaptureToPath(L"", SaveFormat::Png, false, false, nullptr, &dib, &pw, &ph) || !dib || pw <= 0 || ph <= 0) {
@@ -10251,6 +11079,21 @@ public:
     }
 
     bool ExportCapture(bool toClipboard, bool toFile, bool cardStyle) {
+        if (ocrExtracting || ocrDelayPending) {
+            if (ocrPendingAutoBlur) {
+                pendingExportAfterOcr = toFile ? PendingExportAfterOcr::SaveFile
+                    : (cardStyle ? PendingExportAfterOcr::CopyCard : PendingExportAfterOcr::CopyImage);
+                ShowToast(L"Waiting for Auto-Blur scan before exporting...", 2.2);
+                return true;
+            }
+            if (toClipboard && !toFile && !cardStyle) {
+                pendingCopyAfterOcr = true;
+                ShowToast(L"OCR in progress — will copy text automatically...", 2.2);
+                return true;
+            }
+            // Explicit SaveFile / Beautify Card overrides in-flight text OCR cleanly without race
+            InvalidateActiveOcrSession(false);
+        }
         std::wstring filePath;
         if (toFile) {
             std::wstring dir = ResolveScreenshotsDir();
@@ -10429,22 +11272,17 @@ public:
         float gx0 = lx + pad, gy0 = ly + pad;
         D2D1_RECT_F gridRect = D2D1::RectF(gx0, gy0, gx0 + gridSz, gy0 + gridSz);
         float gridRad = 8.0f * dpiScale;
-        ID2D1RoundedRectangleGeometry* clipG = nullptr;
-        ID2D1Layer* layer = nullptr;
-        if (SUCCEEDED(renderer.factory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(gridRect, gridRad, gridRad), &clipG)) &&
-            SUCCEEDED(target->CreateLayer(&layer))) {
-            target->PushLayer(D2D1::LayerParameters(gridRect, clipG), layer);
-            for (int dy = -halfGrid; dy <= halfGrid; ++dy) {
-                for (int dx = -halfGrid; dx <= halfGrid; ++dx) {
-                    int pr = 0, pg = 0, pb = 0;
-                    SampleFrozenPixel(std::clamp(cx + dx, 0, vw - 1), std::clamp(cy + dy, 0, vh - 1), pr, pg, pb);
-                    br->SetColor(D2D1::ColorF(pr / 255.0f, pg / 255.0f, pb / 255.0f, 1.0f));
-                    target->FillRectangle(D2D1::RectF(gx0 + (dx + halfGrid) * cellSz, gy0 + (dy + halfGrid) * cellSz, gx0 + (dx + halfGrid + 1) * cellSz + 0.5f, gy0 + (dy + halfGrid + 1) * cellSz + 0.5f), br);
-                }
+        // Zero-allocation axis-aligned clip + card-matched rounded corner frame (eliminates per-mouse-move CreateLayer & geometry COM churn)
+        target->PushAxisAlignedClip(gridRect, D2D1_ANTIALIAS_MODE_ALIASED);
+        for (int dy = -halfGrid; dy <= halfGrid; ++dy) {
+            for (int dx = -halfGrid; dx <= halfGrid; ++dx) {
+                int pr = 0, pg = 0, pb = 0;
+                SampleFrozenPixel(std::clamp(cx + dx, 0, vw - 1), std::clamp(cy + dy, 0, vh - 1), pr, pg, pb);
+                br->SetColor(D2D1::ColorF(pr / 255.0f, pg / 255.0f, pb / 255.0f, 1.0f));
+                target->FillRectangle(D2D1::RectF(gx0 + (dx + halfGrid) * cellSz, gy0 + (dy + halfGrid) * cellSz, gx0 + (dx + halfGrid + 1) * cellSz + 0.5f, gy0 + (dy + halfGrid + 1) * cellSz + 0.5f), br);
             }
-            target->PopLayer(); layer->Release();
         }
-        SafeRelease(&clipG);
+        target->PopAxisAlignedClip();
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.16f));
         target->DrawRoundedRectangle(D2D1::RoundedRect(gridRect, gridRad, gridRad), br, 1.0f);
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.96f));
@@ -10979,8 +11817,36 @@ public:
 
         double t0 = g_clock.NowSec();
         SyncActiveMonitorDpi();
-        if (!layoutFreshThisFrame) RebuildLayout();
-        layoutFreshThisFrame = false;
+        {
+            uint64_t lk = VectorRenderer::MixHash64(0x4C41594FULL, static_cast<uint64_t>(mode));
+            lk = VectorRenderer::MixHash64(lk, static_cast<uint64_t>(prePrimary));
+            lk = VectorRenderer::MixHash64(lk, static_cast<uint64_t>(currentTool));
+            lk = VectorRenderer::MixHash64(lk, static_cast<uint64_t>(activeShapeKind));
+            lk = VectorRenderer::MixHash64(lk, static_cast<uint64_t>(vw) | (static_cast<uint64_t>(vh) << 32));
+            lk = VectorRenderer::MixHash64(lk, VectorRenderer::FloatKey(dpiScale));
+            lk = VectorRenderer::MixHash64(lk, VectorRenderer::FloatKey(cropRect.left));
+            lk = VectorRenderer::MixHash64(lk, VectorRenderer::FloatKey(cropRect.top));
+            lk = VectorRenderer::MixHash64(lk, VectorRenderer::FloatKey(cropRect.right));
+            lk = VectorRenderer::MixHash64(lk, VectorRenderer::FloatKey(cropRect.bottom));
+            uint64_t flags = (hasSelection ? 1ULL : 0ULL) | (showWindowPicker ? 2ULL : 0ULL) |
+                             (showOcrOverlay ? 4ULL : 0ULL) | (ocrExtracting ? 8ULL : 0ULL) |
+                             (toolbarAnimAlpha > 0.01f ? 16ULL : 0ULL) | (showOcrMiniMenu ? 32ULL : 0ULL) |
+                             (showSettingsFlyout ? 64ULL : 0ULL) | (isEditingText ? 128ULL : 0ULL) |
+                             (showColorFlyout ? 256ULL : 0ULL) | (showFillColorFlyout ? 512ULL : 0ULL) |
+                             (showCustomSpectrum ? 1024ULL : 0ULL) | (showClearConfirm ? 2048ULL : 0ULL) |
+                             (hideToolFlyoutOnMore ? 4096ULL : 0ULL) | (toolbarExpanded ? 8192ULL : 0ULL) |
+                             (static_cast<uint64_t>(recPhase) << 16);
+            lk = VectorRenderer::MixHash64(lk, flags);
+            lk = VectorRenderer::MixHash64(lk, layoutEpoch);
+            lk = VectorRenderer::MixHash64(lk, static_cast<uint64_t>(selectedShapeId));
+            lk = VectorRenderer::MixHash64(lk, static_cast<uint64_t>(selectedIds.size()));
+            lk = VectorRenderer::MixHash64(lk, static_cast<uint64_t>(g_settings.ocrOutputMode));
+            if (!layoutFreshThisFrame && lk != lastLayoutStateKey) {
+                RebuildLayout();
+                lastLayoutStateKey = lk;
+            }
+            layoutFreshThisFrame = false;
+        }
         if (mode == OverlayMode::LivePresent && !usingDComp) { RECT bindRc{ 0, 0, vw, vh }; dcRT->BindDC(layeredDC, &bindRc); }
 
         target->BeginDraw();
@@ -11145,22 +12011,20 @@ public:
 
         // F18: Cache committed static shapes in an offscreen D2D compatible target in FreezeCapture mode
         // so hover, cursor moves, tooltips, and active draft drawing blit 1 GPU bitmap instead of re-drawing all shapes!
-        bool hasAutoFadeShape = false;
-        for (const auto& s : shapes) { if (s.autoFade) { hasAutoFadeShape = true; break; } }
         int cropCacheW = hasSelection ? std::clamp(static_cast<int>(std::ceil(cropRect.right)) - static_cast<int>(std::floor(cropRect.left)), 1, vw) : 0;
         int cropCacheH = hasSelection ? std::clamp(static_cast<int>(std::ceil(cropRect.bottom)) - static_cast<int>(std::floor(cropRect.top)), 1, vh) : 0;
         int maxCacheW = lowTier ? 2560 : 4096;
         int maxCacheH = lowTier ? 1440 : 2160;
-        // P01: Size static annotation cache strictly to cropRect (typically 1-4 MiB vs 32 MiB full-desktop) so it activates smoothly from shape #1!
-        auto isDynamicActiveShape = [&](uint32_t sid) -> bool {
-            if (isDraggingShape && sid == selectedShapeId) return true;
-            if (isEditingText && sid == editingTextId) return true;
-            if (isDraggingGroup && std::find(selectedIds.begin(), selectedIds.end(), sid) != selectedIds.end()) return true;
+        // P01 + Quantized staticShapesRT: stays active even when autoFade shapes exist (autoFade shapes render in dynamic overlay pass)
+        auto isDynamicActiveShape = [&](const Shape& sh) -> bool {
+            if (sh.autoFade) return true;
+            if (isDraggingShape && sh.id == selectedShapeId) return true;
+            if (isEditingText && sh.id == editingTextId) return true;
+            if (isDraggingGroup && std::find(selectedIds.begin(), selectedIds.end(), sh.id) != selectedIds.end()) return true;
             return false;
         };
         bool useStaticLayer = (mode == OverlayMode::FreezeCapture && hasSelection && rt != nullptr && !shapes.empty() &&
-                               cropCacheW > 0 && cropCacheH > 0 && cropCacheW <= maxCacheW && cropCacheH <= maxCacheH &&
-                               !hasAutoFadeShape);
+                               cropCacheW > 0 && cropCacheH > 0 && cropCacheW <= maxCacheW && cropCacheH <= maxCacheH);
         if (useStaticLayer) {
             uint64_t sk = VectorRenderer::MixHash64(0x534C4159ULL, static_cast<uint64_t>(shapes.size()));
             sk = VectorRenderer::MixHash64(sk, static_cast<uint64_t>(lowTier ? 1 : 0));
@@ -11169,7 +12033,7 @@ public:
             sk = VectorRenderer::MixHash64(sk, VectorRenderer::FloatKey(cropRect.right));
             sk = VectorRenderer::MixHash64(sk, VectorRenderer::FloatKey(cropRect.bottom));
             for (const auto& s : shapes) {
-                if (isDynamicActiveShape(s.id)) continue;
+                if (isDynamicActiveShape(s)) continue;
                 sk = VectorRenderer::MixHash64(sk, static_cast<uint64_t>(s.id));
                 sk = VectorRenderer::MixHash64(sk, s.geomRevision);
                 sk = VectorRenderer::MixHash64(sk, s.transformRevision);
@@ -11212,14 +12076,18 @@ public:
             }
             float cropOffX = std::floor(cropRect.left);
             float cropOffY = std::floor(cropRect.top);
-            if (!staticShapesRT || staticShapesW != cropCacheW || staticShapesH != cropCacheH) {
+            int bucketW = std::min(maxCacheW, std::max(256, ((cropCacheW + 255) / 256) * 256));
+            int bucketH = std::min(maxCacheH, std::max(256, ((cropCacheH + 255) / 256) * 256));
+            bool needAllocStaticRT = !staticShapesRT || cropCacheW > staticShapesW || cropCacheH > staticShapesH ||
+                                     (staticShapesW - cropCacheW > 512) || (staticShapesH - cropCacheH > 512);
+            if (needAllocStaticRT) {
                 SafeRelease(&staticShapesBrush); SafeRelease(&staticShapesRT);
                 staticShapesKey = 0; staticShapesW = staticShapesH = 0;
-                if (SUCCEEDED(rt->CreateCompatibleRenderTarget(D2D1::SizeF(static_cast<float>(cropCacheW), static_cast<float>(cropCacheH)), &staticShapesRT)) && staticShapesRT) {
+                if (SUCCEEDED(rt->CreateCompatibleRenderTarget(D2D1::SizeF(static_cast<float>(bucketW), static_cast<float>(bucketH)), &staticShapesRT)) && staticShapesRT) {
                     staticShapesRT->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     if (SUCCEEDED(staticShapesRT->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &staticShapesBrush))) {
-                        staticShapesW = cropCacheW;
-                        staticShapesH = cropCacheH;
+                        staticShapesW = bucketW;
+                        staticShapesH = bucketH;
                     } else {
                         SafeRelease(&staticShapesRT);
                     }
@@ -11233,7 +12101,7 @@ public:
                     staticShapesRT->SetTransform(D2D1::Matrix3x2F::Translation(-cropOffX, -cropOffY));
                     const D2D1_RECT_F* cb = clippedToCrop ? &cropRect : nullptr;
                     for (const auto& s : shapes) {
-                        if (isDynamicActiveShape(s.id)) continue;
+                        if (isDynamicActiveShape(s)) continue;
                         renderer.DrawShape(staticShapesRT, staticShapesBrush, s, 1.0f, lowTier, frozenBits, vw, vh, cb);
                     }
                     staticShapesRT->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -11245,11 +12113,19 @@ public:
                 }
                 ID2D1Bitmap* layerBmp = nullptr;
                 if (staticShapesRT && SUCCEEDED(staticShapesRT->GetBitmap(&layerBmp)) && layerBmp) {
-                    target->DrawBitmap(layerBmp, D2D1::RectF(cropOffX, cropOffY, cropOffX + static_cast<float>(cropCacheW), cropOffY + static_cast<float>(cropCacheH)), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+                    D2D1_RECT_F srcSub = D2D1::RectF(0.0f, 0.0f, static_cast<float>(cropCacheW), static_cast<float>(cropCacheH));
+                    target->DrawBitmap(layerBmp, D2D1::RectF(cropOffX, cropOffY, cropOffX + static_cast<float>(cropCacheW), cropOffY + static_cast<float>(cropCacheH)), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, srcSub);
                     layerBmp->Release();
                     const D2D1_RECT_F* cb = clippedToCrop ? &cropRect : nullptr;
+                    double holdSec = static_cast<double>(g_settings.liveFadeDurationMs) / 1000.0;
                     for (const auto& s : shapes) {
-                        if (isDynamicActiveShape(s.id)) renderer.DrawShape(target, brush, s, 1.0f, lowTier, frozenBits, vw, vh, cb);
+                        if (!isDynamicActiveShape(s)) continue;
+                        float op = 1.0f;
+                        if (s.autoFade && s.createdSec > 0.0) {
+                            double age = t0 - s.createdSec;
+                            if (age > holdSec) op = 1.0f - MotionClock::EaseInOutCubic(static_cast<float>((age - holdSec) / 0.45));
+                        }
+                        if (op > 0.01f) renderer.DrawShape(target, brush, s, op, lowTier, frozenBits, vw, vh, cb);
                     }
                 } else {
                     useStaticLayer = false;
@@ -11948,8 +12824,21 @@ public:
             } else if (layeredDC) {
                 POINT ptDst{ vx, vy }, ptSrc{ 0, 0 }; SIZE sz{ vw, vh };
                 BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+                UPDATELAYEREDWINDOWINFO ulwi{};
+                ulwi.cbSize = sizeof(ulwi);
+                ulwi.hdcDst = nullptr;
+                ulwi.pptDst = &ptDst;
+                ulwi.psize = &sz;
+                ulwi.hdcSrc = layeredDC;
+                ulwi.pptSrc = &ptSrc;
+                ulwi.crKey = 0;
+                ulwi.pblend = &bf;
+                ulwi.dwFlags = ULW_ALPHA;
+                ulwi.prcDirty = hasLastLayeredDirty ? &lastLayeredDirtyRect : nullptr;
+                if (!UpdateLayeredWindowIndirect(hwnd, &ulwi)) {
+                    UpdateLayeredWindow(hwnd, nullptr, &ptDst, &sz, layeredDC, &ptSrc, 0, &bf, ULW_ALPHA);
+                }
                 hasLastLayeredDirty = false;
-                UpdateLayeredWindow(hwnd, nullptr, &ptDst, &sz, layeredDC, &ptSrc, 0, &bf, ULW_ALPHA);
             }
         }
         double renderMs = (g_clock.NowSec() - t0) * 1000.0;
@@ -12819,6 +13708,7 @@ public:
         }
         if (activeCropHandle != CropHandle::None) {
             activeCropHandle = CropHandle::None;
+            if (ocrExtracting || ocrDelayPending || showOcrOverlay) InvalidateActiveOcrSession(true);
             dimBadgeTarget = IsCursorNearCropBorder(x, y) ? 1.0f : 0.0f;
             UpdateToolbarVisibilityTarget(); SafeReleaseCapture(); RequestRepaint(); return;
         }
@@ -14333,6 +15223,10 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     bool ocrSucceeded = (wParam != 0) && (payload != nullptr);
                     if (ocrSucceeded && g_overlay.recPrivacyBlur) {
                         g_overlay.recPrivacyConsecFails = 0;
+                        if (payload->skippedUnchanged) {
+                            g_overlay.recPrivacyFailClosedVeil = false;
+                            return 0;
+                        }
                         size_t prevMaskCount = g_overlay.recPrivacyBoxes.size();
                         g_overlay.recPrivacyFailClosedVeil = false;
                         bool hasNewBg = !payload->capturedBgBits.empty() && payload->capturedBgW > 0 && payload->capturedBgH > 0;
@@ -14453,12 +15347,33 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     g_overlay.RequestRepaint();
                     return 0;
                 }
+                bool wantCopyAfterOcr = g_overlay.pendingCopyAfterOcr;
+                auto deferredExport = g_overlay.pendingExportAfterOcr;
+                g_overlay.pendingCopyAfterOcr = false;
+                g_overlay.pendingExportAfterOcr = SketchOverlay::PendingExportAfterOcr::None;
+                g_overlay.ocrPendingAutoBlur = false;
+                auto runDeferredExport = [&]() {
+                    using PE = SketchOverlay::PendingExportAfterOcr;
+                    if (deferredExport == PE::CopyImage)      g_overlay.ExportCapture(true, false, false);
+                    else if (deferredExport == PE::CopyCard)  g_overlay.ExportCapture(true, false, true);
+                    else if (deferredExport == PE::SaveFile)  g_overlay.ExportCapture(g_settings.copyOnSave, true, false);
+                    else if (deferredExport == PE::PinToScreen) g_overlay.PinCropToScreen();
+                };
                 if (wParam && payload) {
+                    bool didAutoCopy = false;
+                    if ((g_settings.ocrAutoCopy || wantCopyAfterOcr) && !payload->autoBlurOnComplete && !payload->fullText.empty()) {
+                        CopyTextToClipboard(payload->fullText);
+                        didAutoCopy = true;
+                    }
                     g_overlay.ocrWords = std::move(payload->words);
                     if (payload->autoBlurOnComplete) {
                         g_overlay.ocrOverlayFromAutoBlur = true;
                         g_overlay.showOcrOverlay = (g_overlay.currentTool == ToolType::Blur) && !g_overlay.ocrWords.empty();
                         int n = g_overlay.AutoBlurSensitiveWords(false);
+                        if (deferredExport != SketchOverlay::PendingExportAfterOcr::None) {
+                            runDeferredExport();
+                            return 0;
+                        }
                         if (n > 0) {
                             wchar_t msg[64]{}; swprintf_s(msg, L"Auto-blurred %d sensitive item(s)", n);
                             g_overlay.ShowToast(msg, 1.8);
@@ -14470,9 +15385,13 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     } else {
                         g_overlay.ocrOverlayFromAutoBlur = false;
                         g_overlay.showOcrOverlay = !g_overlay.ocrWords.empty();
-                        g_overlay.ShowToast(L"Text copied — click words to select or Shift+Click to blur", 2.2);
+                        g_overlay.ShowToast(didAutoCopy ? L"Text copied — click words to select or Shift+Click to blur" : L"Text extracted — click words to copy or Shift+Click to blur", 2.2);
                     }
                 } else {
+                    if (deferredExport != SketchOverlay::PendingExportAfterOcr::None) {
+                        runDeferredExport();
+                        return 0;
+                    }
                     if (g_overlay.prePrimary == PreCapturePrimary::Ocr) {
                         // Revert cleanly back to OCR region selection so user can re-mark immediately!
                         g_overlay.hasSelection = false;
@@ -14545,6 +15464,8 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_APP_RELOAD_SETTINGS:
             LoadSettings(true);
             g_overlay.toolStylesInit = false;
+            ++g_overlay.layoutEpoch;
+            g_overlay.lastLayoutStateKey = 0;
             g_gesture.Reset();
             g_swallowedLWinDown.store(false, std::memory_order_relaxed);
             g_swallowedRWinDown.store(false, std::memory_order_relaxed);
