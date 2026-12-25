@@ -3,7 +3,7 @@
 // @name            Left Taskbar Quick Pin Dock
 // @description     A persistent icon dock anchored left of the Start button, plus a screen-edge workspace pill. Pin apps or File Explorer workspaces, reorder or unpin by drag, and capture/restore window layouts.
 // @author          Ashix
-// @version         3.2026.2412
+// @version         3.2026.2512
 // @license         MIT
 // @github          https://github.com/k-ashix
 // @twitter         https://x.com/k_ashix
@@ -14,7 +14,7 @@
 // @compilerOptions -luser32 -lshell32 -lole32 -loleaut32 -luuid -lshlwapi -lgdi32 -lgdiplus -lmsimg32 -ldwmapi -lwinmm
 // ==/WindhawkMod==
 
-// Audit & Refinement Scorecard (Baseline v3.2026.1811 -> v3.2026.2412)
+// Audit & Refinement Scorecard (Baseline v3.2026.2412 -> v3.2026.2512: Cold-Boot Hardening + Event-Driven Boot Hook)
 // Performance: 84% -> 93% (scope: atomic hot flags, async workspace restore, Low-Tier/High-Tier EMA frame monitor)
 // UI/UX: 85% -> 93% (scope: PMv2 DPI, TaskbarCreated/DPI/display recovery, F1-F24 hotkeys, Fluent Depth highlights)
 // a11y: 80% -> 89% (scope: GET_X_LPARAM/GET_Y_LPARAM, keyboard Up/Down/Esc/Delete nav in popup, hotkey error logging)
@@ -457,6 +457,16 @@ static std::atomic<bool> SHOW_TOOLTIPS{true};          // Hover tooltip label
 static std::atomic<bool> ENABLE_LIVE_THUMBNAIL{true};  // On = live 2:1 DWM thumbnail | Off = refined hover label only
 static std::atomic<int>  THUMBNAIL_SIZE_PRESET{1};     // 0 = Small (340x170), 1 = Default (440x220), 2 = Large (540x270)
 static std::atomic<bool> g_renderQueued{false};        // Coalesce WM_QPD_RENDER_DOCK posts
+static std::atomic<bool> g_resetTaskbarPending{false}; // Worker-owned g_cachedTaskbar invalidation
+static std::atomic<bool> g_fullRecoveryPending{false}; // Worker-owned full boot-state reset
+static std::atomic<bool> g_bootGeomSignal{false};      // Coalesced Shell_TrayWnd boot layout wake
+static std::atomic<bool> g_bootHookActive{false};      // True iff UI thread currently holds a live g_bootTrayHook
+static std::atomic<bool> g_uiaStartCacheDirty{false};  // Bypass 150 ms UIA cache on event-driven boot wake / recovery
+static HANDLE            g_bootGeomWakeEvent  = NULL;  // Auto-reset event waking WorkerThread on Shell_TrayWnd move
+static HWINEVENTHOOK     g_bootTrayHook       = NULL;  // UI-thread-owned scoped EVENT_OBJECT_LOCATIONCHANGE hook
+static HWND              g_bootHookTrayWnd    = NULL;  // Shell_TrayWnd currently watched by g_bootTrayHook
+static DWORD             g_bootHookTrayPid    = 0;
+static DWORD             g_bootHookTrayTid    = 0;
 static UINT              g_msgTaskbarCreated = 0;      // Registered "TaskbarCreated" message for shell restart recovery
 
 // Shared Fluent Depth, Motion Clock & Device-Tier helpers
@@ -1103,6 +1113,7 @@ static const UINT WM_QPD_RENDER_DOCK        = WM_APP + 8;
 static const UINT WM_QPD_WSPOPUP_OPEN       = WM_APP + 9;
 static const UINT WM_QPD_WSPOPUP_CLOSE      = WM_APP + 10;
 static const UINT WM_QPD_REASSERT_TOPMOST   = WM_APP + 11;
+static const UINT WM_QPD_SYNC_BOOT_HOOK     = WM_APP + 12;  // wParam: 1=arm Shell_TrayWnd boot hook, 0=disarm
 static std::atomic<UINT> g_hotkeyMods{MOD_CONTROL | MOD_ALT};  // atomic -- worker LoadSettings writes, UI hotkey re-register reads.
 
 static std::atomic<UINT> g_hotkeyKey{'P'};               // Default: Ctrl+Alt+P (atomic: worker writes, UI reads).
@@ -1405,17 +1416,43 @@ struct StartFindCtx {
     bool found;
 };
 
+// Read Windows 11 taskbar alignment from HKCU\...\Explorer\Advanced\TaskbarAl.
+// 0 = Left-aligned, 1 (or absent on Win11) = Center-aligned.
+static bool QpIsTaskbarCenteredInRegistry() {
+    HKEY k = NULL;
+    DWORD val = 1;
+    DWORD sz = sizeof(val);
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                      0, KEY_READ, &k) == ERROR_SUCCESS) {
+        DWORD type = 0;
+        if (RegQueryValueExW(k, L"TaskbarAl", NULL, &type, (LPBYTE)&val, &sz) != ERROR_SUCCESS ||
+            type != REG_DWORD) {
+            val = 1;
+        }
+        RegCloseKey(k);
+    }
+    return (val != 0);
+}
+
 static BOOL CALLBACK FindStartCallback(HWND hwnd, LPARAM lParam) {
     StartFindCtx* ctx = (StartFindCtx*)lParam;
     wchar_t cls[256] = {};
     GetClassNameW(hwnd, cls, 256);
-    bool isStart = (wcsstr(cls, L"Start") != NULL) || (wcsstr(cls, L"InputSite") != NULL);
+    // Never match Windows.UI.Input.InputSite.WindowClass: on Win11 it is the
+    // full-width XAML island container starting at tbr.left == 0, which caused
+    // cold-boot false matches at startLeft = 0 before Explorer finished centering.
+    bool isStart = (wcsstr(cls, L"Start") != NULL);
     if (!isStart) return TRUE;
 
     RECT r = {};
     GetWindowRect(hwnd, &r);
-    LONG tbMid = ctx->taskbarRect.left + (ctx->taskbarRect.right - ctx->taskbarRect.left) / 2;
-    if (r.left > tbMid) return TRUE;  // Ignore Start buttons on the right half (centered taskbar)
+    LONG tbWidth = ctx->taskbarRect.right - ctx->taskbarRect.left;
+    LONG tbMid   = ctx->taskbarRect.left + tbWidth / 2;
+    LONG childW  = r.right - r.left;
+    // Ignore unpositioned (0-width) or container-sized children, and right-half hits.
+    if (childW <= 0 || childW >= tbWidth / 2) return TRUE;
+    if (r.left < ctx->taskbarRect.left || r.left > tbMid) return TRUE;
 
     if (!ctx->found || r.left < ctx->bestLeft) {
         ctx->bestLeft = r.left;
@@ -1424,19 +1461,106 @@ static BOOL CALLBACK FindStartCallback(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
+// Scoped UI Automation fallback anchored strictly to Shell_TrayWnd (never desktop
+// root, avoiding multi-monitor Shell_SecondaryTrayWnd collisions). Only invoked
+// when the Win32 Start child HWND is absent or not yet positioned past tbRect.left.
+// Results are briefly cached (150 ms) so HasTaskbarGeometryChanged + RefreshTaskbarCache
+// in the same poll cycle never run UIA twice back-to-back.
+static bool GetStartButtonLeftEdgeUIA(HWND taskbar, const RECT& tbRect, LONG* outLeft) {
+    static ULONGLONG s_lastProbeMs   = 0;
+    static HWND      s_lastProbeTb   = NULL;
+    static RECT      s_lastProbeRect = {};
+    static bool      s_lastFound     = false;
+    static LONG      s_lastLeft      = 0;
+
+    ULONGLONG now = GetTickCount64();
+    bool cacheDirty = g_uiaStartCacheDirty.exchange(false);
+    bool rectSame = (tbRect.left == s_lastProbeRect.left && tbRect.top == s_lastProbeRect.top &&
+                     tbRect.right == s_lastProbeRect.right && tbRect.bottom == s_lastProbeRect.bottom);
+    if (!cacheDirty && taskbar == s_lastProbeTb && rectSame && (now - s_lastProbeMs) < 150) {
+        if (s_lastFound && s_lastLeft >= tbRect.left && s_lastLeft < tbRect.right) {
+            if (outLeft) *outLeft = s_lastLeft;
+            return true;
+        }
+        return false;
+    }
+
+    s_lastProbeMs   = now;
+    s_lastProbeTb   = taskbar;
+    s_lastProbeRect = tbRect;
+    s_lastFound     = false;
+    s_lastLeft      = 0;
+
+    HRESULT hrInit = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool didInit = SUCCEEDED(hrInit);
+    if (FAILED(hrInit) && hrInit != RPC_E_CHANGED_MODE) {
+        return false;
+    }
+
+    bool found = false;
+    LONG resolvedLeft = 0;
+    IUIAutomation* pAuto = NULL;
+    if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
+                                   IID_IUIAutomation, (void**)&pAuto)) && pAuto) {
+        IUIAutomationElement* pTbEl = NULL;
+        if (SUCCEEDED(pAuto->ElementFromHandle(taskbar, &pTbEl)) && pTbEl) {
+            VARIANT vId;
+            VariantInit(&vId);
+            vId.vt = VT_BSTR;
+            vId.bstrVal = SysAllocString(L"StartButton");
+            IUIAutomationCondition* pCond = NULL;
+            if (vId.bstrVal &&
+                SUCCEEDED(pAuto->CreatePropertyCondition(UIA_AutomationIdPropertyId, vId, &pCond)) && pCond) {
+                IUIAutomationElement* pStartEl = NULL;
+                if (SUCCEEDED(pTbEl->FindFirst(TreeScope_Descendants, pCond, &pStartEl)) && pStartEl) {
+                    RECT br = {};
+                    if (SUCCEEDED(pStartEl->get_CurrentBoundingRectangle(&br))) {
+                        LONG tbWidth = tbRect.right - tbRect.left;
+                        LONG btnW    = br.right - br.left;
+                        if (btnW > 0 && btnW < tbWidth / 2 &&
+                            br.left >= tbRect.left && br.left < tbRect.right) {
+                            resolvedLeft = br.left;
+                            found = true;
+                        }
+                    }
+                    pStartEl->Release();
+                }
+                pCond->Release();
+            }
+            VariantClear(&vId);
+            pTbEl->Release();
+        }
+        pAuto->Release();
+    }
+
+    if (didInit) CoUninitialize();
+
+    s_lastFound = found;
+    s_lastLeft  = resolvedLeft;
+    if (found) {
+        if (outLeft) *outLeft = resolvedLeft;
+        return true;
+    }
+    return false;
+}
+
 static bool GetStartButtonLeftEdge(HWND taskbar, const RECT& tbRect, LONG* outLeft) {
-    // Fast path: direct child lookup
+    LONG tbWidth = tbRect.right - tbRect.left;
+    if (tbWidth <= 0) return false;
+
+    // Fast path: direct Win32 Start child lookup (zero COM/UIA overhead once settled)
     HWND startDirect = FindWindowExW(taskbar, NULL, L"Start", NULL);
     if (startDirect) {
         RECT sr = {};
         GetWindowRect(startDirect, &sr);
-        if (sr.left > tbRect.left && sr.left < tbRect.right) {
+        LONG sw = sr.right - sr.left;
+        if (sw > 0 && sw < tbWidth / 2 && sr.left > tbRect.left && sr.left < tbRect.right) {
             if (outLeft) *outLeft = sr.left;
             return true;
         }
     }
 
-    // Enumerate all taskbar children to find Start
+    // Secondary Win32 child enumeration (Start class only, never InputSite)
     StartFindCtx ctx = {};
     ctx.taskbar      = taskbar;
     ctx.taskbarRect  = tbRect;
@@ -1444,10 +1568,28 @@ static bool GetStartButtonLeftEdge(HWND taskbar, const RECT& tbRect, LONG* outLe
     ctx.found        = false;
     EnumChildWindows(taskbar, FindStartCallback, (LPARAM)&ctx);
 
-    // report Start explicitly as not-found instead of
-    // substituting a fabricated tbRect.left + width/5 estimate. Callers treat a
-    // false result as QP_LAYOUT_PENDING (keep booting) rather than committing to
-    // a layout for a Start position that was never actually resolved.
+    if (ctx.found && ctx.bestLeft > tbRect.left) {
+        if (outLeft) *outLeft = ctx.bestLeft;
+        return true;
+    }
+
+    // On a confirmed left-aligned taskbar (TaskbarAl == 0), skip UIA when a
+    // left-edge Win32 Start child was already found (zero COM overhead at rest).
+    if (ctx.found && !QpIsTaskbarCenteredInRegistry()) {
+        if (outLeft) *outLeft = ctx.bestLeft;
+        return true;
+    }
+
+    // Scoped UIA fallback for Win11 XAML-hosted StartButton (24H2/25H2/26H2+ or cold boot)
+    LONG uiaLeft = 0;
+    if (GetStartButtonLeftEdgeUIA(taskbar, tbRect, &uiaLeft)) {
+        if (outLeft) *outLeft = uiaLeft;
+        return true;
+    }
+
+    // If a genuine left-aligned Win32 Start child was found at tbRect.left, report it
+    // so QpDecideTaskbarLayout can classify against TaskbarAl (PENDING if centered,
+    // UNSUPPORTED if truly left-aligned).
     if (ctx.found) {
         if (outLeft) *outLeft = ctx.bestLeft;
         return true;
@@ -1519,20 +1661,28 @@ enum QpLayoutDecision { QP_LAYOUT_PENDING = 0, QP_LAYOUT_OK, QP_LAYOUT_UNSUPPORT
 static inline QpLayoutDecision QpDecideTaskbarLayout(long tbrLeft, long tbrRight,
                                                      long startLeft,
                                                      int dockGapPx, int dockWidth,
-                                                     int minRoom) {
+                                                     int minRoom,
+                                                     bool registryCentered = true) {
     if (tbrRight <= tbrLeft) return QP_LAYOUT_PENDING;
-    // startLeft strictly inside taskbar bounds required for a trustworthy probe:
-    //   >= tbrRight: nonsensical read -- probe failed, keep retrying (PENDING).
-    //   <= tbrLeft:  Start hugs the left edge -- this IS the left-aligned layout;
-    //                it's a confirmed bad layout, not a missing probe (UNSUPPORTED).
     if (startLeft >= tbrRight) return QP_LAYOUT_PENDING;
-    if (startLeft <= tbrLeft)  return QP_LAYOUT_UNSUPPORTED;
+    // If Windows 11 TaskbarAl == 1 (centered) but Start still reads at/near the
+    // left edge, Explorer is still finishing cold-boot XAML centering: stay
+    // PENDING instead of falsely locking into UNSUPPORTED.
+    if (startLeft <= tbrLeft) {
+        return registryCentered ? QP_LAYOUT_PENDING : QP_LAYOUT_UNSUPPORTED;
+    }
     if (dockGapPx < 0) dockGapPx = 0;
     long room = (startLeft - (long)dockGapPx) - tbrLeft;
     if (room < 0) room = 0;
     int need = dockWidth < minRoom ? dockWidth : minRoom;
     if (need < 1) need = 1;
-    return (room >= need) ? QP_LAYOUT_OK : QP_LAYOUT_UNSUPPORTED;
+    if (room < need) {
+        if (registryCentered && startLeft <= tbrLeft + 64) {
+            return QP_LAYOUT_PENDING;
+        }
+        return QP_LAYOUT_UNSUPPORTED;
+    }
+    return QP_LAYOUT_OK;
 }
 
 // Detect the rightmost edge of any left-anchored taskbar widget (e.g. Win11 Widgets)
@@ -1660,19 +1810,11 @@ static void RefreshTaskbarCache() {
     // DPI must be refreshed before any geometry calculations
     RefreshDpiScale();
 
-    // Dock width  --  content-fitted, cached until it needs to change.
-    // A pin/unpin marks the width dirty so the dock re-fits its real content
-    // (shrink on unpin, grow on pin).  Clearing the cache forces a recompute
-    // below.  Also reset the app-region scroll viewport so it never points
-    // past the (possibly smaller) new pin count.
-    if (g_dockWidthDirty.load()) {
-        g_fixedDockWidth     = 0;
-        g_appScrollStart     = 0;
-        g_wsPopupScrollStart = 0;
-        g_dockWidthDirty.store(false);
-    }
-
-    if (g_fixedDockWidth == 0) {
+    // Compute a local candidate dock width WITHOUT mutating g_fixedDockWidth or
+    // g_dockPositionLocked until QpDecideTaskbarLayout confirms QP_LAYOUT_OK.
+    // This eliminates the cold-boot cache-poisoning deadlock where an early
+    // startLeft == 0 clamped g_fixedDockWidth to 80 and locked g_stabilizedDockLeft = 0.
+    auto ComputeCandidateWidth = [&](int& outMaxFitApps, int& outSafeLeft) -> int {
         int appPinCount = 0;
         int wsPinCount  = 0;
         if (g_csInitialized) {
@@ -1682,23 +1824,21 @@ static void RefreshTaskbarCache() {
             LeaveCriticalSection(&g_cs);
         }
 
-        g_safeLeftEdgePx = GetTaskbarSafeLeftEdge(tb, tbr);
-        int maxDockBudgetPx = (int)(startLeft - DOCK_GAP_PX) - g_safeLeftEdgePx;
+        outSafeLeft = GetTaskbarSafeLeftEdge(tb, tbr);
+        int maxDockBudgetPx = (int)(startLeft - DOCK_GAP_PX) - outSafeLeft;
         if (maxDockBudgetPx < MIN_VALID_DOCK_WIDTH) maxDockBudgetPx = MIN_VALID_DOCK_WIDTH;
 
-        // Workspaces stay anchored; if limitVisiblePins is ON, respect maxVisibleWorkspaces
-        int wsSlots = GetVisibleWorkspaceSlots(wsPinCount);
-
+        int wsSlots    = GetVisibleWorkspaceSlots(wsPinCount);
         int wsRegionW  = (wsSlots > 0)
                          ? (wsSlots * ICON_SIZE) + ((wsSlots - 1) * ICON_SPACING)
                          : 0;
         int sectionGap = (wsSlots > 0 && appPinCount > 0) ? SECTION_GAP : 0;
         int fixedOverhead = DOCK_PAD_LEFT + wsRegionW + sectionGap + DOCK_PAD_RIGHT;
 
-        int slotPitch = ICON_SIZE + ICON_SPACING;
+        int slotPitch  = ICON_SIZE + ICON_SPACING;
         int maxFitApps = (maxDockBudgetPx - fixedOverhead + ICON_SPACING) / std::max(1, slotPitch);
         if (maxFitApps < 1) maxFitApps = 1;
-        g_dynamicMaxAppSlots = maxFitApps;
+        outMaxFitApps = maxFitApps;
 
         int appSlots = std::max(MIN_APP_SLOTS, appPinCount);
         int capApps  = LIMIT_VISIBLE_PINS.load()
@@ -1707,9 +1847,100 @@ static void RefreshTaskbarCache() {
         if (appSlots > capApps) appSlots = capApps;
 
         int appRegionW = (appSlots * ICON_SIZE) + ((appSlots - 1) * ICON_SPACING);
-        g_fixedDockWidth = fixedOverhead + appRegionW;
-        g_fixedDockWidth = std::max(g_fixedDockWidth, MIN_VALID_DOCK_WIDTH);
-        g_fixedDockWidth = std::min(g_fixedDockWidth, maxDockBudgetPx);
+        int candW = fixedOverhead + appRegionW;
+        candW = std::max(candW, MIN_VALID_DOCK_WIDTH);
+        candW = std::min(candW, maxDockBudgetPx);
+        return candW;
+    };
+
+    bool widthDirty = g_dockWidthDirty.load();
+    int  candMaxFit = std::max(1, g_dynamicMaxAppSlots.load());
+    int  candSafeL  = g_safeLeftEdgePx;
+    bool needRecomputeWidth = widthDirty || (g_fixedDockWidth <= 0) || g_layoutUnsupported;
+    int  candidateWidth = needRecomputeWidth
+                        ? ComputeCandidateWidth(candMaxFit, candSafeL)
+                        : g_fixedDockWidth;
+
+    bool regCentered = QpIsTaskbarCenteredInRegistry();
+    QpLayoutDecision layout = QpDecideTaskbarLayout(
+        tbr.left, tbr.right, startLeft, DOCK_GAP_PX,
+        candidateWidth, MIN_VALID_DOCK_WIDTH, regCentered);
+
+    // Rate-limited layout diagnostic
+    static DWORD s_lastGeomLog = 0;
+    DWORD now = GetTickCount();
+
+    if (layout == QP_LAYOUT_PENDING) {
+        // Explorer is still centering the taskbar at cold boot. Do NOT commit
+        // g_fixedDockWidth, g_dockPositionLocked, or STATE_STABLE.
+        g_layoutUnsupported = false;
+        if (g_systemState == STATE_STABLE && g_dockLocalW <= 0) {
+            g_systemState = STATE_BOOT;
+        }
+        if (now - s_lastGeomLog > 1000) {
+            Wh_Log(L"GEOMETRY: PENDING (boot/centering startLeft=%d tbLeft=%d regCentered=%d)",
+                   (int)startLeft, (int)tbr.left, (int)regCentered);
+            s_lastGeomLog = now;
+        }
+        return;
+    }
+
+    if (layout == QP_LAYOUT_UNSUPPORTED) {
+        // Confirmed left-aligned taskbar (or genuinely insufficient room):
+        // invalidate geometry caches so a future switch back to centered starts
+        // completely clean, hide both windows, and settle to STATE_STABLE.
+        if (!g_layoutUnsupported) {
+            Wh_Log(L"GEOMETRY: UNSUPPORTED -- no room left of Start, hiding (startLeft=%d tbLeft=%d regCentered=%d)",
+                   (int)startLeft, (int)tbr.left, (int)regCentered);
+        }
+        g_layoutUnsupported   = true;
+        g_systemState         = STATE_STABLE;
+        g_fixedDockWidth      = 0;
+        g_dockPositionLocked  = false;
+        g_positionInitialized = false;
+        g_dockWidthLocked     = false;
+        g_stableGeometryCount = 0;
+        g_lastStableWidth     = 0;
+        g_cachedDockRect      = {};
+        if (g_csInitialized) EnterCriticalSection(&g_cs);
+        g_dockLocalW          = 0;
+        g_dockLocalH          = 0;
+        if (g_csInitialized) LeaveCriticalSection(&g_cs);
+        if (g_overlayWnd && IsWindow(g_overlayWnd))
+            ShowWindow(g_overlayWnd, SW_HIDE);
+        if (g_inputWnd && IsWindow(g_inputWnd))
+            ShowWindow(g_inputWnd, SW_HIDE);
+        return;
+    }
+
+    // QP_LAYOUT_OK: validated room left of Start. If recovering from UNSUPPORTED
+    // (e.g. live Left -> Center toggle), perform a clean STATE_BOOT reset so the
+    // state machine locks the real width and position from scratch.
+    if (g_layoutUnsupported) {
+        g_layoutUnsupported   = false;
+        g_fixedDockWidth      = 0;
+        g_dockPositionLocked  = false;
+        g_positionInitialized = false;
+        g_dockWidthLocked     = false;
+        g_stableGeometryCount = 0;
+        g_lastStableWidth     = 0;
+        g_systemState         = STATE_BOOT;
+        g_bootStartTime       = GetTickCount();
+        needRecomputeWidth    = true;
+        candidateWidth        = ComputeCandidateWidth(candMaxFit, candSafeL);
+        Wh_Log(L"GEOMETRY: room reappeared left of Start -- resetting to STATE_BOOT (w=%d)", candidateWidth);
+    }
+
+    if (widthDirty) {
+        g_appScrollStart     = 0;
+        g_wsPopupScrollStart = 0;
+        g_dockWidthDirty.store(false);
+    }
+
+    if (needRecomputeWidth) {
+        g_safeLeftEdgePx     = candSafeL;
+        g_dynamicMaxAppSlots = candMaxFit;
+        g_fixedDockWidth     = candidateWidth;
     }
 
     // Anchor dock right edge just left of the Start button
@@ -1724,18 +1955,15 @@ static void RefreshTaskbarCache() {
         dockRight = g_fixedDockWidth;
     }
 
-    // Position stabilization: lock X after first valid read, only update on
-    // significant changes to prevent micro-jitter from Start-button detection noise.
+    // Position stabilization: lock X after first valid QP_LAYOUT_OK read.
     if (!g_dockPositionLocked) {
         g_stabilizedDockLeft = dockLeft;
         g_dockPositionLocked = true;
     } else {
         int delta = abs(dockLeft - g_stabilizedDockLeft);
         if (delta > POS_RESET_THRESHOLD) {
-            // Large change (resolution switch, taskbar moved)  --  full re-lock
             g_stabilizedDockLeft = dockLeft;
         } else if (delta > POS_LOCK_THRESHOLD) {
-            // Moderate drift  --  update the locked position
             g_stabilizedDockLeft = dockLeft;
         }
         dockLeft  = g_stabilizedDockLeft;
@@ -1748,7 +1976,7 @@ static void RefreshTaskbarCache() {
     UpdateDockTargetPosition((float)dockLeft, (float)dockTop);
 
     // Snap current position on first valid geometry to prevent fly-in from (0,0)
-    if (!g_positionInitialized && dockLeft > 0) {
+    if (!g_positionInitialized && dockLeft >= 0) {
         g_dockCurrentX        = (float)dockLeft;
         g_dockCurrentY        = (float)dockTop;
         g_dockTargetX         = g_dockCurrentX;
@@ -1759,65 +1987,9 @@ static void RefreshTaskbarCache() {
     int newW = dockRight - dockLeft;
     int newH = dockBottom - dockTop;
 
-    // Rate-limited geometry log
-    static DWORD s_lastGeomLog = 0;
-    DWORD now = GetTickCount();
     if (now - s_lastGeomLog > 1000) {
-        Wh_Log(L"GEOMETRY: w=%d dockLeft=%d startLeft=%d", newW, dockLeft, startLeft);
+        Wh_Log(L"GEOMETRY: OK w=%d dockLeft=%d startLeft=%d state=%d", newW, dockLeft, startLeft, (int)g_systemState);
         s_lastGeomLog = now;
-    }
-
-    // classify the layout instead of the old blanket early-return
-    // `if (newW <= 0 || startLeft <= tbr.left + 50) return;`, which fired on every
-    // call for a LEFT-ALIGNED taskbar (Start at ~tbr.left+16) and left the state
-    // machine stuck in STATE_BOOT forever (dock clamped over Start, 100 ms poll
-    // that never backs off). Decide against the *intended* dock width
-    // (g_fixedDockWidth), not the left-edge-clamped newW.
-    QpLayoutDecision layout = QpDecideTaskbarLayout(
-        tbr.left, tbr.right, startLeft, DOCK_GAP_PX,
-        g_fixedDockWidth, MIN_VALID_DOCK_WIDTH);
-
-    if (layout == QP_LAYOUT_PENDING) {
-        // Geometry not trustworthy yet (cold boot / Start not detected). Keep
-        // the boot poll running; do NOT commit to a layout or settle the state.
-        return;
-    }
-
-    if (layout == QP_LAYOUT_UNSUPPORTED) {
-        // Left-aligned taskbar: no room for the dock. Hide it and SETTLE the
-        // state machine to STATE_STABLE so the worker's poll cadence relaxes
-        // (STATE_STABLE -> 500 ms) instead of spinning at 100 ms in STATE_BOOT.
-        if (!g_layoutUnsupported) {
-            Wh_Log(L"GEOMETRY: left-aligned taskbar -- no room for dock, hiding (startLeft=%d tbLeft=%d)",
-                      (int)startLeft, (int)tbr.left);
-        }
-        g_layoutUnsupported = true;
-        g_systemState       = STATE_STABLE;   // terminal/idle: polling backs off
-        // hide BOTH the overlay AND the input window. Hiding only
-        // the overlay left the transparent g_inputWnd sitting at its last (now
-        // wrong) position, still eating clicks over Start on a left-aligned
-        // taskbar. Hide both so nothing is left at an old/fake position.
-        if (g_overlayWnd && IsWindow(g_overlayWnd))
-            ShowWindow(g_overlayWnd, SW_HIDE);
-        if (g_inputWnd && IsWindow(g_inputWnd))
-            ShowWindow(g_inputWnd, SW_HIDE);
-        return;
-    }
-
-    // QP_LAYOUT_OK: there is room. If we were previously hidden as unsupported
-    // (e.g. the user just switched Start back to centered), un-hide and let the
-    // normal state-machine flow below re-establish geometry.
-    if (g_layoutUnsupported) {
-        g_layoutUnsupported = false;
-        // restore BOTH windows we hid above (overlay + input),
-        // mirroring the hide path, so the dock and its click surface both come
-        // back. RepositionOverlay below re-seats them at the now-valid geometry
-        // so neither is left at an old/fake position.
-        if (g_overlayWnd && IsWindow(g_overlayWnd))
-            ShowWindow(g_overlayWnd, SW_SHOWNOACTIVATE);
-        if (g_inputWnd && IsWindow(g_inputWnd))
-            ShowWindow(g_inputWnd, SW_SHOWNOACTIVATE);
-        Wh_Log(L"GEOMETRY: room reappeared left of Start -- dock re-enabled");
     }
 
     // Helper lambda: re-seat all pinned-app icon positions from the now-valid
@@ -1844,7 +2016,7 @@ static void RefreshTaskbarCache() {
     // reaches count=2 -> STATE_STABLE.  Previously lastWidth was left at 0 here,
     // requiring two extra STABILIZING calls instead of one.
     if (g_systemState == STATE_BOOT) {
-        if (newW > MIN_VALID_DOCK_WIDTH) {
+        if (newW >= MIN_VALID_DOCK_WIDTH) {
             if (g_csInitialized) EnterCriticalSection(&g_cs);   // guard geometry writes with the lock WM_PAINT holds
 
             g_dockLocalW          = newW;
@@ -1866,7 +2038,7 @@ static void RefreshTaskbarCache() {
 
     // Stabilising: lock after 2 consecutive reads within +/-10 px
     if (g_systemState == STATE_STABILIZING) {
-        if (newW > MIN_VALID_DOCK_WIDTH) {
+        if (newW >= MIN_VALID_DOCK_WIDTH) {
             if (g_lastStableWidth > 0 && abs(newW - g_lastStableWidth) < 10) {
                 g_stableGeometryCount++;
             } else {
@@ -1909,7 +2081,7 @@ static void RefreshTaskbarCache() {
     // pin/unpin marks the width dirty), so ANY difference here is a real
     // content/DPI resize -- never measurement jitter.  Follow it exactly and
     // re-seat every icon so the shrink/grow reflows the slots cleanly.
-    if (newW != g_dockLocalW && newW > MIN_VALID_DOCK_WIDTH) {
+    if (newW != g_dockLocalW && newW >= MIN_VALID_DOCK_WIDTH) {
         if (g_csInitialized) EnterCriticalSection(&g_cs);   // guard geometry write with the lock WM_PAINT holds
 
         g_dockLocalW = newW;
@@ -8252,15 +8424,86 @@ static void EwpCreateWindowsOnUiThread();
 static void EwpApplySettingsOnUiThread();
 static void EwpRecoverOnUiThread();
 
+// Scoped Shell_TrayWnd boot WinEvent hook (UI-thread owned).
+// Watches EVENT_OBJECT_LOCATIONCHANGE on Shell_TrayWnd's process/thread ONLY
+// while the dock is in STATE_BOOT/STATE_STABILIZING so the dock snaps in the
+// exact millisecond Explorer finishes centering the taskbar, then unhooks in
+// STATE_STABLE for zero steady-state overhead.
+static void CALLBACK QpBootTrayWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
+                                            LONG idObject, LONG, DWORD, DWORD) {
+    if (event != EVENT_OBJECT_LOCATIONCHANGE || idObject != OBJID_WINDOW || !hwnd) return;
+    HWND targetTb = g_bootHookTrayWnd;
+    if (!targetTb) return;
+    if (hwnd != targetTb && GetAncestor(hwnd, GA_ROOT) != targetTb) return;
+
+    static ULONGLONG s_lastSignalMs = 0;
+    ULONGLONG now = GetTickCount64();
+    if (now - s_lastSignalMs < 25) return;
+    s_lastSignalMs = now;
+
+    g_uiaStartCacheDirty.store(true);
+    g_bootGeomSignal.store(true);
+    if (g_bootGeomWakeEvent) SetEvent(g_bootGeomWakeEvent);
+}
+
+static void QpDisarmBootTrayHookOnUiThread() {
+    if (g_bootTrayHook) {
+        UnhookWinEvent(g_bootTrayHook);
+        g_bootTrayHook = NULL;
+        Wh_Log(L"BOOT_HOOK: disarmed (steady state)");
+    }
+    g_bootHookTrayWnd = NULL;
+    g_bootHookTrayPid = 0;
+    g_bootHookTrayTid = 0;
+    g_bootHookActive.store(false);
+}
+
+static void QpArmBootTrayHookOnUiThread() {
+    HWND tb = FindWindowW(L"Shell_TrayWnd", NULL);
+    if (!tb || !IsWindow(tb)) {
+        QpDisarmBootTrayHookOnUiThread();
+        return;
+    }
+    DWORD pid = 0;
+    DWORD tid = GetWindowThreadProcessId(tb, &pid);
+    if (!pid || !tid) {
+        QpDisarmBootTrayHookOnUiThread();
+        return;
+    }
+
+    if (g_bootTrayHook && g_bootHookTrayWnd == tb &&
+        g_bootHookTrayPid == pid && g_bootHookTrayTid == tid) {
+        g_bootHookActive.store(true);
+        return; // already hooked to this Shell_TrayWnd instance
+    }
+
+    QpDisarmBootTrayHookOnUiThread();
+    g_bootHookTrayWnd = tb;
+    g_bootHookTrayPid = pid;
+    g_bootHookTrayTid = tid;
+    g_bootTrayHook = SetWinEventHook(
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+        NULL, QpBootTrayWinEventProc,
+        pid, tid,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    g_bootHookActive.store(g_bootTrayHook != NULL);
+    if (g_bootTrayHook) {
+        Wh_Log(L"BOOT_HOOK: armed on Shell_TrayWnd (pid=%lu tid=%lu)", (unsigned long)pid, (unsigned long)tid);
+    }
+}
+
 static void QpScheduleFullRecovery(HWND hwnd, bool resetTaskbar, const wchar_t* reason) {
     Wh_Log(L"RECOVERY: %s", reason);
-    if (resetTaskbar) {
-        if (g_csInitialized) EnterCriticalSection(&g_cs);
-        g_cachedTaskbar = NULL;
-        if (g_csInitialized) LeaveCriticalSection(&g_cs);
-    }
+    // Keep WorkerThread as the sole geometry State Owner: signal atomic flags
+    // instead of mutating g_cachedTaskbar on the UI thread.
+    if (resetTaskbar) g_resetTaskbarPending.store(true);
+    g_fullRecoveryPending.store(true);
     g_dockWidthDirty.store(true);
     g_settingsReloadPending.store(true);
+    g_uiaStartCacheDirty.store(true);
+    g_bootGeomSignal.store(true);
+    if (g_bootGeomWakeEvent) SetEvent(g_bootGeomWakeEvent);
+    QpArmBootTrayHookOnUiThread();
     EwpRecoverOnUiThread();
     if (hwnd && IsWindow(hwnd)) InvalidateRect(hwnd, NULL, FALSE);
 }
@@ -8319,6 +8562,11 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     case WM_QPD_WSPOPUP_CLOSE:
         CloseWorkspacePopupOnUi(wParam != 0);
+        return 0;
+
+    case WM_QPD_SYNC_BOOT_HOOK:
+        if (wParam != 0) QpArmBootTrayHookOnUiThread();
+        else             QpDisarmBootTrayHookOnUiThread();
         return 0;
 
     case WM_QPD_REASSERT_TOPMOST:
@@ -8820,50 +9068,74 @@ DWORD WINAPI WorkerThread(LPVOID) {
     DWORD pendingDockClickTick = 0;
     int   rPressDockIdx        = -1;
     POINT rPressDockPt         = {};
-    DWORD lastGeometryCheck = GetTickCount();
-    DWORD bootWatchdogStart = GetTickCount();
+    // Seed lastGeometryCheck in the past so the first geometry pass runs
+    // immediately on WorkerThread startup (0 ms delay on live reloads).
+    DWORD lastGeometryCheck   = GetTickCount() - 1000u;
+    DWORD bootWatchdogStart   = GetTickCount();
+    int   bootWatchdogRetries = 0;
 
     while (WaitForSingleObject(g_exitEvent, 0) != WAIT_OBJECT_0) {
         if (!g_csInitialized) { WaitForSingleObject(g_exitEvent, 16); continue; }
 
         // ================================================================
-        //  SETTINGS RELOAD  --  marshaled onto the worker thread
+        //  SETTINGS RELOAD & FULL RECOVERY  --  marshaled onto WorkerThread
         // ================================================================
-        // WhTool_ModSettingsChanged runs on an arbitrary Windhawk thread and now
-        // only raises g_settingsReloadPending. ALL setting reads and worker-owned
-        // geometry writes happen HERE, on the worker -- their sole owner -- so a
-        // settings change can never race the worker's reads/writes. Reload + clamp,
-        // invalidate the width/position caches (under g_cs, matching how
-        // RefreshTaskbarCache guards them), then let the normal geometry poll below
-        // re-resolve and re-show the dock. Backdrop + hotkey depend on the freshly
-        // read settings, so (re)apply them here too, after LoadSettings has run.
         if (g_settingsReloadPending.exchange(false)) {
             LoadSettings();
+            bool doResetTaskbar = g_resetTaskbarPending.exchange(false);
+            bool doFullRecovery = g_fullRecoveryPending.exchange(false);
             EnterCriticalSection(&g_cs);
-            g_dockPositionLocked = false;   // a settings change is explicit, not jitter: let DOCK_GAP_FROM_START apply live
-            g_fixedDockWidth     = 0;       // force a width recompute at the new settings
+            if (doResetTaskbar) g_cachedTaskbar = NULL;
+            g_dockPositionLocked = false;
+            g_fixedDockWidth     = 0;
             g_lastDpiForWidth    = 0;
+            if (doFullRecovery) {
+                g_dockWidthLocked     = false;
+                g_positionInitialized = false;
+                g_stableGeometryCount = 0;
+                g_lastStableWidth     = 0;
+                g_lastStartLeft       = 0;
+                g_layoutUnsupported   = false;
+                g_systemState         = STATE_BOOT;
+                g_dockLocalW          = 0;
+                g_dockLocalH          = 0;
+                g_cachedDockRect      = {};
+                g_bootStartTime       = GetTickCount();
+                bootWatchdogRetries   = 0;
+            }
             LeaveCriticalSection(&g_cs);
-            g_dockWidthDirty     = true;    // next poll runs RefreshTaskbarCache + RepositionOverlay
+            g_dockWidthDirty = true;
             if (g_overlayWnd && IsWindow(g_overlayWnd)) {
                 InvalidateRect(g_overlayWnd, NULL, FALSE);
                 PostMessageW(g_overlayWnd, WM_QPD_REREGISTER_HOTKEY, 0, 0);
             }
-            Wh_Log(L"SETTINGS APPLIED (worker): maxPins=%d iconSz=%d reorder=%d explorerWorkspaces=%d",
+            Wh_Log(L"SETTINGS APPLIED (worker): maxPins=%d iconSz=%d reorder=%d explorerWorkspaces=%d fullRecovery=%d",
                    MAX_PINNED_APPS, BASE_ICON_SIZE, (int)ENABLE_REORDER,
-                   (int)ENABLE_EXPLORER_WORKSPACE_PINS);
+                   (int)ENABLE_EXPLORER_WORKSPACE_PINS, (int)doFullRecovery);
         }
 
         POINT cursor = {};
         GetCursorPos(&cursor);
         DWORD now = GetTickCount();
 
+        // Sync scoped Shell_TrayWnd boot WinEvent hook with actual live hook state:
+        // armed while booting/stabilizing (or recovering zero-width), disarmed once settled.
+        bool wantBootHook = (g_systemState != STATE_STABLE) || (!g_layoutUnsupported && g_dockLocalW <= 0);
+        if (g_overlayWnd && IsWindow(g_overlayWnd)) {
+            static DWORD s_lastBootHookSyncMs = 0;
+            bool hookActive = g_bootHookActive.load();
+            if (wantBootHook != hookActive && (DWORD)(now - s_lastBootHookSyncMs) >= 100u) {
+                s_lastBootHookSyncMs = now;
+                PostMessageW(g_overlayWnd, WM_QPD_SYNC_BOOT_HOOK, wantBootHook ? 1 : 0, 0);
+            }
+        }
+
+        // Event-driven wake from Shell_TrayWnd EVENT_OBJECT_LOCATIONCHANGE during boot
+        bool bootSignalFired = g_bootGeomSignal.exchange(false);
+
         // Safety geometry poll + running-state + auto-hide check.
-        // Poll every 100 ms while still in boot/stabilizing so the dock becomes
-        // visible within one poll cycle after WhTool_ModInit.  Once geometry is locked
-        // (STATE_STABLE), drop to a relaxed 500 ms cadence to save CPU.
         DWORD pollIntervalMs = (g_systemState != STATE_STABLE) ? 100u : (DWORD)RUNNING_STATE_CHECK_MS;
-        if (now - lastGeometryCheck > pollIntervalMs || g_dockWidthDirty) {
+        if (bootSignalFired || (now - lastGeometryCheck > pollIntervalMs) || g_dockWidthDirty) {
             // Fullscreen suppression is cheap and must be sampled every poll so
             // the dock hides/reappears in lock-step with fullscreen apps and the
             // snip overlay -- not only when taskbar geometry happens to change.
@@ -8917,15 +9189,38 @@ DWORD WINAPI WorkerThread(LPVOID) {
         // 100 ms forever on a left-aligned taskbar. RefreshTaskbarCache still runs
         // on the normal geometry poll above, which re-enables the dock if room
         // reappears -- the watchdog is only for the genuine zero-width boot race.
-        if (!g_layoutUnsupported && g_dockLocalW == 0 && (int)(now - bootWatchdogStart) > 100) {
-            Wh_Log(L"WATCHDOG: forcing geometry refresh");
-            RefreshTaskbarCache();
-            if (g_dockLocalW > 0) {
-                RepositionOverlay();
-                if (g_overlayWnd && IsWindow(g_overlayWnd))
-                    InvalidateRect(g_overlayWnd, NULL, FALSE);
+        // Bounded cold-boot watchdog: invalidates stale caches before retrying and
+        // backs off (100 -> 250 -> 500 -> 1000 ms) so it never spins CPU if Explorer
+        // is temporarily unavailable.
+        if (g_dockLocalW > 0 || g_layoutUnsupported) {
+            bootWatchdogRetries = 0;
+        } else {
+            DWORD wdInterval = (bootWatchdogRetries < 10) ? 100u
+                             : (bootWatchdogRetries < 25) ? 250u
+                             : (bootWatchdogRetries < 50) ? 500u : 1000u;
+            if ((DWORD)(now - bootWatchdogStart) > wdInterval) {
+                if (bootWatchdogRetries == 0 || (bootWatchdogRetries % 10) == 0) {
+                    Wh_Log(L"WATCHDOG: forcing geometry refresh (retry=%d state=%d fixedW=%d)",
+                           bootWatchdogRetries, (int)g_systemState, g_fixedDockWidth);
+                }
+                g_fixedDockWidth     = 0;
+                g_dockPositionLocked = false;
+                if (g_systemState == STATE_STABLE) g_systemState = STATE_BOOT;
+                // Re-arm boot hook if Shell_TrayWnd appeared after initial UiThread startup
+                if (g_overlayWnd && IsWindow(g_overlayWnd)) {
+                    PostMessageW(g_overlayWnd, WM_QPD_SYNC_BOOT_HOOK, 1, 0);
+                }
+                RefreshTaskbarCache();
+                if (g_dockLocalW > 0) {
+                    RepositionOverlay();
+                    if (g_overlayWnd && IsWindow(g_overlayWnd))
+                        InvalidateRect(g_overlayWnd, NULL, FALSE);
+                    bootWatchdogRetries = 0;
+                } else {
+                    if (bootWatchdogRetries < 1000) bootWatchdogRetries++;
+                }
+                bootWatchdogStart = now;
             }
-            bootWatchdogStart = now;
         }
 
         // ================================================================
@@ -9869,7 +10164,12 @@ DWORD WINAPI WorkerThread(LPVOID) {
             WaitForSingleObject(g_exitEvent, 8);
         } else if (g_idleFrames < 10 || notStableYet) {
             if (!notStableYet) g_idleFrames++;   // don't accrue idle frames during boot
-            WaitForSingleObject(g_exitEvent, 16);
+            if (notStableYet && g_bootGeomWakeEvent) {
+                HANDLE hs[2] = { g_exitEvent, g_bootGeomWakeEvent };
+                WaitForMultipleObjects(2, hs, FALSE, 16);
+            } else {
+                WaitForSingleObject(g_exitEvent, 16);
+            }
         } else {
             SetHighResTimer(false);
             WaitForSingleObject(g_exitEvent, 50);
@@ -13522,6 +13822,7 @@ static DWORD WINAPI UiThreadProc(LPVOID) {
     if (ok) ok = CreateGhostWindow();
     if (ok) {
         SyncKeyboardGestureHookOnUiThread();
+        QpArmBootTrayHookOnUiThread();
         EwpCreateWindowsOnUiThread();
 
         // Snap position immediately so there is no fly-in from (0,0) at startup.
@@ -13570,6 +13871,7 @@ static DWORD WINAPI UiThreadProc(LPVOID) {
     // happens here; the plain GDI/DIB/CS/icon frees stay in WhTool_ModUninit (which runs
     // this teardown's globals as harmless no-ops after it joins this thread). DIBs
     // are intentionally NOT deleted here to avoid a double-free with WhTool_ModUninit.
+    QpDisarmBootTrayHookOnUiThread();
     StopKeyboardGestureHookThread();
     if (g_overlayWnd && IsWindow(g_overlayWnd) && g_hotkeyKey != 0 && g_hotkeyMods != 0)
         UnregisterHotKey(g_overlayWnd, HOTKEY_PIN_ID);
@@ -13806,21 +14108,25 @@ BOOL WhTool_ModInit() {
 
     g_exitEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!g_exitEvent) { WhTool_ModUninit(); return FALSE; }
+    g_bootGeomWakeEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
 
     QueryPerformanceFrequency(&g_perfFreq);  // enable sub-ms animation timing
-    g_bootStartTime = GetTickCount();
-    g_systemState   = STATE_BOOT;
+    g_bootStartTime     = GetTickCount();
+    g_systemState       = STATE_BOOT;
     g_layoutUnsupported = false;   // re-probe layout fresh on init
+    g_resetTaskbarPending.store(false);
+    g_fullRecoveryPending.store(false);
+    g_bootGeomSignal.store(false);
+    g_bootHookActive.store(false);
+    g_uiaStartCacheDirty.store(true);
 
-
-    // single non-blocking geometry probe. Try once so the FIRST
-    // paint uses correct geometry when the taskbar/DWM are already up (the common
-    // reload case). If composition isn't ready yet (cold boot) g_dockLocalW stays
-    // 0 -- but we no longer Sleep-retry on the lifecycle thread: the worker's
-    // 100 ms boot poll + snap-position logic recovers the geometry within one
-    // cycle, so we don't block Explorer startup / the Windhawk UI here.
+    // Initialize theme + DPI-scaled constants (ICON_SIZE, GHOST_SIZE) and load
+    // pins BEFORE starting threads, while leaving RefreshTaskbarCache() strictly
+    // to WorkerThread (single geometry State Owner). WorkerThread runs its first
+    // geometry pass immediately on startup (0 ms wait) and wakes instantaneously
+    // on Shell_TrayWnd layout events via g_bootGeomWakeEvent.
     RefreshSystemLightTheme();
-    RefreshTaskbarCache();
+    RefreshDpiScale();
     LoadPinnedApps();
 
     // all top-level windows and the pin hotkey are now
@@ -13846,7 +14152,7 @@ BOOL WhTool_ModInit() {
     // write g_taskbarAutoHide and call RepositionOverlay() concurrently. The worker is
     // now the single owner of the auto-hide state, so there is no startup race window.
 
-    Wh_Log(L"INIT: v3.2026.1811 OK. state=%d pinned=%d reorder=%d explorerWorkspaces=%d delay=%d hotkey=0x%X+0x%X autohide=%d",
+    Wh_Log(L"INIT: v3.2026.2512 OK. state=%d pinned=%d reorder=%d explorerWorkspaces=%d delay=%d hotkey=0x%X+0x%X autohide=%d",
               g_systemState, (int)g_pinnedApps.size(),
               (int)ENABLE_REORDER,
               (int)ENABLE_EXPLORER_WORKSPACE_PINS,
@@ -13939,6 +14245,10 @@ void WhTool_ModUninit() {
         g_restoreExecCsInit = false;
     }
 
+    if (g_bootGeomWakeEvent) {
+        CloseHandle(g_bootGeomWakeEvent);
+        g_bootGeomWakeEvent = NULL;
+    }
     if (g_exitEvent) {
         CloseHandle(g_exitEvent);
         g_exitEvent = NULL;
